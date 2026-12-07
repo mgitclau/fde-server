@@ -14,11 +14,13 @@ FDE Server 是 FDE Recorder 桌面軟體的後端，整個服務就是**一個�
 
 ## 先選一種安裝方式
 
-| 方式 | 適合 |
-|---|---|
-| [A. 一行指令](#a-一行指令) | 一般情況，最快 |
-| [B. Docker Compose](#b-docker-compose) | 機器上已經在用 Docker |
-| [C. 手動 + systemd](#c-手動--systemd) | 想知道每一步在做什麼，或不能執行遠端腳本 |
+**建議用 A。** 每個新版本只保證、只測試 A；B 和 C 在 v0.0.1 測過，之後的版本不再逐一測試。
+
+| 方式 | 適合 | 測試狀態 |
+|---|---|---|
+| [A. 一行指令](#a-一行指令) | 一般情況，最快 | 每個版本都測 |
+| [B. Docker Compose](#b-docker-compose) | 機器上已經在用 Docker | 只在 v0.0.1 測過 |
+| [C. 手動 + systemd](#c-手動--systemd) | 想知道每一步在做什麼，或不能執行遠端腳本 | 只在 v0.0.1 測過 |
 
 ---
 
@@ -70,6 +72,8 @@ curl -fsSL https://raw.githubusercontent.com/mgitclau/fde-server/main/install.sh
 
 ## B. Docker Compose
 
+> 未在每個版本測試（只在 v0.0.1 測過）；有問題請改用 A。
+
 映像檔在 `ghcr.io/mgitclau/fde-server`（x86 與 ARM 都有）。容器內部用 8443，對外埠由 `FDE_PORT` 決定（預設 443）。
 
 > 下面的 `docker` 指令沒有加 `sudo`：一般帳號請先執行 `sudo usermod -aG docker $USER` 並重新登入，或在每個 `docker` 指令前自己加 `sudo`。
@@ -113,6 +117,8 @@ docker compose down -v     # 連資料一起刪除（無法復原）
 ---
 
 ## C. 手動 + systemd
+
+> 未在每個版本測試（只在 v0.0.1 測過）；步驟跟 A 的 install.sh 做的事一樣。
 
 ### 1. 安裝
 
