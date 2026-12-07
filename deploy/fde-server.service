@@ -1,0 +1,28 @@
+[Unit]
+Description=FDE Server (backend for FDE Recorder)
+Documentation=https://github.com/mgitclau/fde-server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=fde-server
+Group=fde-server
+ExecStart=/usr/local/bin/fde-server serve --config /etc/fde-server/config.toml
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+
+# Bind port 443 without running as root.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+# Sandboxing: the service may only write to its data directory.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/fde-server
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

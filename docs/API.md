@@ -1,0 +1,440 @@
+# FDE Server — Interface Contract (v0.0.1)
+
+This file is the single source of truth shared by the server core, the admin web UI,
+the deployment scripts, the simulated client and the real client (FDE Recorder v0.0.6).
+If something here is ambiguous, ask; don't guess differently in two places.
+
+- One binary `fde-server` (Rust, axum + tokio, SQLite via rusqlite, rustls, rcgen, argon2).
+- The admin web UI is static files in `web/`, embedded into the binary (rust-embed) and served at `/`.
+- All UI text is **Traditional Chinese (Taiwan)**.
+- HTTPS only, self-signed certificate; clients pin the certificate fingerprint.
+
+---------------------------------------------------------------------------------------------------
+
+## 1. Repository layout
+
+```
+Cargo.toml            server crate (package `fde-server`); `tools/` is excluded from the workspace
+src/                  server Rust code                                   (owner: core)
+web/                  admin UI: index.html, app.js, style.css, … (no build step, no CDN) (owner: UI)
+docs/API.md           this file
+install.sh            method A installer (repo root, fetched from raw.githubusercontent) (owner: deploy)
+docker-compose.yml    method B                                                         (owner: deploy)
+Dockerfile            image for ghcr.io/mgitclau/fde-server                            (owner: deploy)
+deploy/fde-server.service   systemd unit for methods A and C                           (owner: deploy)
+.github/workflows/    CI: build + release on tag v*                                    (owner: deploy)
+README.md             Traditional Chinese, three install methods                       (owner: deploy)
+tools/fde-sim/        simulated client, standalone crate with its own [workspace]      (owner: tests)
+tests/                end-to-end test scripts                                          (owner: tests)
+```
+
+## 2. Configuration, files, CLI
+
+### 2.1 Config file — `/etc/fde-server/config.toml` (default path; override with `--config PATH` or env `FDE_CONFIG`)
+```toml
+public_ip   = "203.0.113.10"   # required: the IP clients connect to (goes into connection codes)
+port        = 443              # listen port (default 443)
+public_port = 443              # optional, port written into connection codes (default = port)
+bind        = "0.0.0.0"        # optional, listen address (default 0.0.0.0)
+data_dir    = "/var/lib/fde-server"   # default
+display_utc_offset_min = 480   # optional, time zone used by the admin UI for "today" & display (default 480 = Taipei)
+```
+Every key can be overridden by env: `FDE_PUBLIC_IP`, `FDE_PORT`, `FDE_PUBLIC_PORT`, `FDE_BIND`,
+`FDE_DATA_DIR`, `FDE_DISPLAY_UTC_OFFSET_MIN`. Env wins over the file. A missing config file is fine
+if the env provides `public_ip` (this is how Docker runs). `serve` refuses to start without `public_ip`.
+
+### 2.2 Data directory (`data_dir`)
+```
+fde.db                SQLite (WAL)
+tls/cert.pem          self-signed cert (ECDSA P-256, SAN = public_ip, valid 20 years)
+tls/key.pem           private key (mode 0600)
+uploads/<company_id>/<device_id>/<YYYY-MM-DD>/<package_id>.zip   completed packages
+uploads/.partial/<upload_id>.part                                in-progress uploads
+tmp/                  temporary files (day bundles for download)
+```
+The cert is created once (first `serve`/`info`/`admin` run) and **never regenerated automatically**
+(clients pin it). Changing `public_ip` does not require a new cert.
+
+### 2.3 CLI
+```
+fde-server [serve] [--config PATH]           run the server (default subcommand)
+fde-server info [--json] [--config PATH]     print version, admin URL, fingerprint (creates cert if missing)
+fde-server admin create --username U [--display-name N] [--password P] [--json]
+                                             create a PLATFORM admin. If --password is omitted a random
+                                             one-time password is generated and printed; the user must
+                                             change it at first login. Fails (exit 3) if U exists.
+fde-server admin reset-password --username U [--json]   new one-time password (must change at login)
+fde-server admin list [--json]               list admin accounts
+fde-server --version                          prints "fde-server 0.0.1"
+```
+`info --json` → `{"version","public_ip","port","public_port","admin_url","fingerprint_b32","fingerprint_hex","data_dir","config_path"}`
+`admin create --json` / `reset-password --json` → `{"username","password"}` (`password` null if given on the command line)
+`admin list --json` → `[{"username","display_name","role","company","active"}]`
+
+These subcommands open the same SQLite file as the running service (WAL makes this safe). They must be run
+as the user that owns `data_dir` (`sudo -u fde-server fde-server admin create …`). When run as root on a
+data_dir owned by someone else, the binary prints a warning and fixes ownership of files it created.
+
+Exit codes: 0 ok, 1 generic error, 2 bad config, 3 already exists / not found.
+
+### 2.4 Connection code & fingerprint
+```
+fde://<public_ip>:<public_port>/k/<KEY>?fp=<FP>
+fde://203.0.113.10:443/k/AQ7M-9K2D-X5FM-7Q2K?fp=MFRGGZDFMZTWQ2LKNNWG23TPOA
+```
+- KEY: 16 chars from `ABCDEFGHJKMNPQRSTUVWXYZ23456789` (31 symbols, no 0/O/1/I/L), shown as 4 groups of 4.
+  Server normalizes (uppercase, strip `-` and spaces) and stores only `sha256(normalized)`; it keeps the last
+  4 chars ("tail") for display (`fde_••••7Q2K`).
+- FP: `base32(RFC 4648, uppercase, no padding)` of the **first 16 bytes of SHA-256 over the leaf certificate DER**
+  → 26 characters. Client must compute the same from the presented cert and refuse on mismatch
+  (hostname verification is not used; the IP is not a DNS name).
+- The admin UI also shows `fingerprint_hex` (full SHA-256, colon-separated) in "伺服器資訊".
+
+---------------------------------------------------------------------------------------------------
+
+## 3. Device API (used by FDE Recorder) — `https://<ip>:<port>/api/v1/…`
+
+- JSON bodies, UTF-8. Max JSON body 256 KB.
+- Times sent by the device are RFC 3339 **with offset** (device local time), e.g. `2026-12-07T15:41:48+08:00`.
+  Times sent by the server in this API are RFC 3339 UTC (`…Z`).
+- Errors: HTTP status + `{"error":"<code>","message":"<繁中說明>"}`.
+- Authenticated endpoints use `Authorization: Bearer <device_token>`. Invalid token → **401** with `error` one of:
+  - `key_revoked` (key 停用), `unbound` (key 已解綁這台), `company_disabled` (公司帳號停用), `invalid_token`.
+  The client shows 「金鑰已停用」/「已解綁」/「公司帳號已停用」 and stops heartbeats/uploads (it may retry enroll only
+  after the user enters a new code).
+- Rate limit → **429** `{"error":"rate_limited","retry_after_sec":N}`.
+
+### 3.1 `POST /api/v1/enroll`
+Request:
+```json
+{ "key": "AQ7M-9K2D-X5FM-7Q2K",
+  "machine_id_hash": "hex sha256 of the OS machine id (64 hex chars)",
+  "hostname": "ACC-PC01", "os": "Windows 11 Pro 26H2", "os_family": "windows|macos",
+  "app_version": "0.0.6" }
+```
+Rules:
+- key not found → 404 `key_not_found`; key revoked → 403 `key_revoked`; company disabled → 403 `company_disabled`.
+- key unused → create device, bind key, issue token → 200.
+- key bound to a device with the **same** `machine_id_hash` → re-enroll: rotate token (old one stops working), 200.
+- key bound to a device with a **different** `machine_id_hash` → 409 `key_bound_elsewhere`.
+- Rate limit: per source IP max 10 enroll attempts / minute and 30 failed attempts / hour.
+
+Response 200:
+```json
+{ "device_token": "fdt_<43 chars base64url>",
+  "device": { "id": 7, "label": "TW-01" },
+  "company": { "id": 1, "name": "A 公司", "utc_offset_min": 480 },
+  "user": { "name": "陳怡君", "dept": "會計" },
+  "key_tail": "7Q2K",
+  "config_version": 12,
+  "config": { …effective settings, §5… },
+  "heartbeat_sec": 60,
+  "server_time": "2026-12-07T07:41:48Z" }
+```
+`device.label` = company prefix + `-` + 2-digit running number per company (`TW-01`, `JP-03`), assigned at first bind.
+A device is a (key, machine) binding: after 解綁 and enrolling the same key on another machine you get a NEW device
+(new id and label); the old device row is kept for history (status `detached`).
+
+### 3.2 `POST /api/v1/heartbeat`  (Bearer token)
+Request (all fields except `state` optional; send what you have):
+```json
+{ "sent_at": "2026-12-07T15:41:48+08:00",
+  "state": "active|idle|shutting_down",
+  "reason": "system_shutdown|user_quit|password_quit",      // only with shutting_down
+  "app_version": "0.0.6", "os": "Windows 11 Pro 26H2", "hostname": "ACC-PC01",
+  "permissions": { "accessibility": true, "input_monitoring": true, "screen_recording": false },  // macOS; omit/null on Windows
+  "autostart": true, "password_set": true, "paused": false,
+  "last_ok":  { "input": "<rfc3339|null>", "screenshot": "…", "app": "…", "url": "…" },
+  "count_1h": { "input": 1284, "screenshot": 96, "app_switch": 31, "url": 58, "browser_min": 22 },
+  "errors_1h": { "screenshot_capture_failed": 23 },
+  "backlog_mb": 42.5,
+  "config_version": 12,
+  "events": [ { "at": "…", "type": "app_start|password_quit|perm_changed|pause|resume|error|upload_failed", "detail": "text" } ] }
+```
+Semantics for the client:
+- `state`: `active` = keyboard/mouse activity within the last heartbeat interval; `idle` = running but no activity;
+  `shutting_down` = sent once right before quitting / OS shutdown (with `reason`).
+- `last_ok.X` = last time capture X **succeeded**. `app` should be refreshed whenever reading the focused app/window
+  succeeds (also without a switch); `url` whenever reading a browser URL succeeds.
+- `count_1h.X` = successes in the last 60 minutes. `browser_min` = minutes in the last hour a browser was focused.
+- `errors_1h`: counts per error code in the last hour; prefixes map to items: `input_*`, `screenshot_*`, `app_*`, `url_*`.
+- `events`: things that happened since the previous heartbeat (server de-duplicates by `(type, at)`).
+
+Response 200:
+```json
+{ "server_time": "…Z",
+  "config_version": 13,
+  "config": { … },                 // present only when the device's config_version differs
+  "commands": [ { "id": 5, "kind": "upload_now|recheck|pause|resume", "created_at": "…Z" } ],
+  "heartbeat_sec": 60 }
+```
+`commands` contains every command for this device that has no result yet and is < 24 h old; the client must
+de-duplicate by `id` and report each with §3.3. `heartbeat_sec` = effective `hb` × 60.
+
+### 3.3 `POST /api/v1/commands/{id}/result`  (Bearer)
+`{ "ok": true, "message": "已上傳 3 包，共 42 MB" }` → 200 `{}`. Command of another device → 404.
+
+### 3.4 Uploads (Bearer)
+A package is one zip file produced by the client. `package_id` is client-chosen, `[A-Za-z0-9_-]{1,64}`, unique per device.
+
+`POST /api/v1/uploads`
+```json
+{ "package_id": "20261207-1500-a1b2", "date": "2026-12-07", "size": 44040192, "sha256": "<64 hex>" }
+```
+→ 200 `{ "upload_id": "<32 hex>", "received": 0, "status": "partial|complete", "max_chunk": 8388608 }`
+- Same `package_id` already known with same size+sha256 → returns the existing upload (resume point in `received`;
+  `status:"complete"` means the client may delete its local copy).
+- Same `package_id` with different size/sha → 409 `package_conflict`.
+- `size` > 4 GiB → 413 `too_large`. Not enough disk (free < size + 1 GiB) → 507 `insufficient_storage`.
+
+`PUT /api/v1/uploads/{upload_id}?offset=N`  body = raw bytes (`application/octet-stream`), ≤ `max_chunk` (8 MiB)
+- `N` must equal the current `received`, else 409 `{"error":"offset_mismatch","received":R}`.
+- Writing past `size` → 400 `too_much_data`.
+- → 200 `{ "received": R }`.
+- A connection that drops mid-chunk: the server keeps whatever bytes were fully written; the client asks
+  `POST /api/v1/uploads` again (same package_id) to learn `received`, then continues.
+
+`POST /api/v1/uploads/{upload_id}/complete`
+- `received != size` → 409 `{"error":"incomplete","received":R}`.
+- sha256 mismatch → 422 `sha256_mismatch`; the server discards the partial data (received → 0); client restarts.
+- OK → file moved to its final path, 200 `{ "ok": true }`. **Only after this the client deletes its local copy.**
+
+---------------------------------------------------------------------------------------------------
+
+## 4. Server-side logic
+
+Time zone: "today", charts and displayed times use `display_utc_offset_min` (platform time, Taipei by default).
+Each company has `utc_offset_min` (台灣 480, 日本 540); upload windows are evaluated in company local time.
+
+### 4.1 Device state
+`G` (lost grace) = `hb × lostAfter` minutes from the device's effective settings.
+- key revoked → `off`, `off_reason:"key_revoked"`; device detached (解綁) → `off`, `off_reason:"unbound"`;
+  company disabled → `off`, `off_reason:"company_disabled"`.
+- never sent a heartbeat → `off`, `off_reason:"never"`.
+- last heartbeat was `shutting_down` → `off`, `off_reason:"shutdown"` (UI: 「正常關機」, or 「今天未開機」 if before today).
+- now − last_heartbeat > G → `lost`.
+- else `online` with `activity` = last state (`active|idle`).
+
+### 4.2 Today's timeline segments
+From heartbeat log (`hb_log(device_id, ts, state)`, kept 15 days). Day = 00:00–24:00 platform time; output up to now.
+Between consecutive heartbeats a→b: if b−a ≤ G → segment (a,b] gets b.state (`active|idle`); if a.state is
+`shutting_down` → `off`; else `lost`. Before the first heartbeat of the day: `off`, unless the previous heartbeat (yesterday)
+is within G and not shutting_down (then continue its state). After the last heartbeat: same rule against now.
+Adjacent equal segments are merged. Output `[[start_unix, end_unix, "active|idle|off|lost"], …]`.
+
+### 4.3 The five lights (`perm`, `input`, `shot`, `app`, `url`)
+Each light: `{ "status": "good|warn|crit|idle", "last_ok": unix|null, "count": number|null, "reason": "繁中一句話" }`.
+- Device not online → all `idle` (UI label 「無資料」), values from the last heartbeat.
+- `perm`: `permissions` null → `good` 「Windows 不需要另外授權」; all true → `good`; any false → `crit` (name which).
+- `input`: count_1h.input > 0 → `good`; else `idle` 「最近沒有鍵盤滑鼠動作，人可能不在座位，不算故障。」
+- `shot` / `app` / `url` (setting for it turned off → `idle` 「已在設定中關閉」; `in_use` = count_1h.input > 0;
+  `stale(x)` = last_ok.input is newer than last_ok.x by more than `silent` minutes (rule threshold, default 15), or x has
+  never succeeded):
+  - not in_use → `idle`.
+  - `shot`: count 0 → `crit`; stale → `crit`; any `screenshot_*` error → `warn`; else `good`.
+  - `app`: last_ok.app missing or stale → `crit` (app_switch may legitimately be 0 — it is only displayed);
+    any `app_*` error → `warn`; else `good`.
+  - `url`: browser_min < 5 and url count 0 → `idle` 「這段時間沒有使用瀏覽器」; count 0 → `crit`;
+    browser_min ≥ silent and stale → `crit`; any `url_*` error, or browser_min ≥ 10 and url < browser_min / 5 → `warn`; else `good`.
+  Setting keys: shot↔`screenshots`, app↔`appwin`, url↔`url`.
+- `needs_attention` = lost, or any light crit/warn, or app_version < latest_version, or backlog_mb > backlog threshold.
+
+`latest_version` = highest `app_version` seen across all devices (semver compare).
+
+### 4.4 Alerts
+Rules (key, default on, severity, threshold options, default threshold):
+| key | default | severity | threshold | text |
+|---|---|---|---|---|
+| `lost` | on | crit | minutes 15/30/60/120, default 30 | 失聯（沒心跳，也沒說要關機）超過 |
+| `perm` | on | crit | — (立即) | 權限被關閉 |
+| `silent` | on | crit (red light) / warn (yellow) | minutes 5/15/30, default 15 | 有人在用電腦，某一項卻沒記到（紅）或明顯偏少（黃），持續超過 |
+| `backlog` | on | warn | MB 200/500/1000, default 500 | 待上傳積壓超過 |
+| `quit` | on | warn | — (立即) | 有人用密碼退出軟體 |
+| `version` | on | warn | — (開機時) | 版本落後最新版 |
+| `noboot` | off | warn | — (每天 18:00 當地) | 上班日整天沒開機 |
+
+Rules are layered like settings: platform layer `all` + optional per-company override (`company:<id>`).
+At most one OPEN alert per (device, rule, item). Alerts auto-close when the condition clears
+(`closed_reason` e.g. 「10:12 自動恢復」, 「10:06 軟體重新開啟，自動結束」, 「已更新到 0.0.6」), or manually
+(「標為已處理」 by a user → `closed_reason` 「<name> 標為已處理」). `quit` closes when the app starts again.
+Evaluation runs on every heartbeat and every 30 s in the background. No email/LINE in v0.0.1.
+
+### 4.5 Remote settings — three layers
+Layers: `all` (platform defaults, complete object) → `company:<id>` (partial) → `device:<id>` (partial).
+Effective = `{...all, ...company, ...device}`. Each saved layer stores `version` = a global counter value taken at save
+time; a device's `config_version` = max(version of its three layers). Only platform admins edit `all`.
+Saving a layer equal to its parent drops the key (the UI does this; the server also strips keys equal to the parent).
+
+Settings keys (validation is strict; unknown keys → 400):
+| key | type | allowed | default |
+|---|---|---|---|
+| `upInterval` | int minutes | 15, 30, 60, 240, 1440 (1440 = once a day at 18:00 local) | 60 |
+| `upWindow` | string | `all` [0–24h), `lunch_night` [0–8h)+[12–13h)+[18–24h), `night` [0–8h)+[18–24h) (local) | `all` |
+| `bandwidth` | int Mbps | 1, 2, 5, 10, 0 (= unlimited) | 5 |
+| `keepDays` | int | 0, 3, 7, 14 | 3 |
+| `hb` | int minutes | 1, 2, 5 | 1 |
+| `lostAfter` | int | 3, 5, 10 | 3 |
+| `shotGap` | number s | 0.5, 1, 2, 5 | 1 |
+| `shotWidth` | int px | 1280, 1600, 1920, 2560 | 1600 |
+| `shotQ` | int | 20–95 step 5 | 60 |
+| `screenshots` `clicks` `element` `typed` `shortcuts` `appwin` `url` `wintext` `clipboard` `clipContent` `process` | bool | | true |
+| `excluded` | string[] | ≤ 50 items, each 1–64 chars | `["1Password","Bitwarden","LastPass","Dashlane","KeePassXC","鑰匙圈存取","認證管理員"]` |
+
+Upload ticks (client & server "next upload"): minutes-of-day `m = 0, upInterval, 2·upInterval, …` that fall inside the
+window; `upInterval = 1440` → a single tick at 18:00 (1080) if inside the window, else the window's first minute.
+
+### 4.6 Events (事件紀錄)
+`{ id, at (unix), type, title, text, device_id|null, company_id|null, actor|null }`; types:
+`power` (開機 / 正常關機 / 恢復連線), `lost`, `perm`, `password` (用密碼退出 / 重新開啟), `error`, `upload`, `setting`,
+`key`, `alert` (告警開始). Upload success is logged as ONE event per company per hour
+(「A 公司 5 台完成上傳，共 186 MB」); failures per device. Setting changes record actor + a readable diff
+(「M 修改「B 社（日本）」：複製的文字內容 → 關閉」). Visibility: device/company events → that company + platform;
+events with company_id null → platform only.
+
+---------------------------------------------------------------------------------------------------
+
+## 5. Admin API — `https://<ip>:<port>/api/admin/…` (used by `web/`)
+
+Conventions
+- Session cookie `fde_session` (HttpOnly; Secure; SameSite=Strict; Path=/), 7 days absolute / 24 h idle.
+- Every non-GET request must send header `X-FDE-Admin: 1` (CSRF guard) and `Content-Type: application/json`
+  (when it has a body). Missing → 403 `csrf`.
+- Not logged in → 401 `login_required`. Must change password first → 403 `password_change_required`
+  (only `/me`, `/me/password`, `/logout` work). Wrong company → **404** `not_found` (don't reveal existence).
+  Platform-only endpoint as company admin → 403 `forbidden`.
+- Errors `{ "error": "<code>", "message": "<繁中>" }`. Times are **unix seconds**. IDs are integers except upload ids.
+- Roles: `platform` (M; sees everything) and `company` (sees and edits only its `company_id`).
+  Every query is filtered server-side by role — the UI hiding things is not enough.
+
+### 5.1 Auth
+- `POST /api/admin/login` `{username, password}` → 200 `{user}` + cookie. Wrong → 401 `bad_credentials`.
+  Rate limit 10/min per IP; 5 consecutive failures for a username → locked 60 s (429).
+- `POST /api/admin/logout` → 200.
+- `GET /api/admin/me` → `{ user: {id, username, display_name, role, company_id|null, must_change_password},
+  server: {version, display_utc_offset_min}, open_alerts }`
+- `POST /api/admin/me/password` `{old_password, new_password}` (new ≥ 8 chars) → 200.
+- `GET /api/admin/setup/{token}` (no login) → `{username, display_name, company_name}`; invalid/expired → 404.
+- `POST /api/admin/setup/{token}` `{password}` → sets password, logs in (cookie), token consumed → `{user}`.
+  Setup links: `https://<public_ip>:<public_port>/#setup/<token>`, valid 7 days, shown once.
+
+### 5.2 Overview & devices
+`GET /api/admin/overview` → 
+```json
+{ "now": 1765093320, "display_utc_offset_min": 480, "latest_version": "0.0.6",
+  "thresholds": { "backlog_mb": 500 },            // effective platform backlog threshold (per company in devices[].backlog_threshold_mb)
+  "companies": [ { "id": 1, "name": "A 公司", "short": "A 公司（台灣）", "region": "TW", "utc_offset_min": 480 } ],
+  "devices": [ DeviceSummary, … ] }
+```
+`DeviceSummary`:
+```json
+{ "id": 7, "label": "TW-01", "company_id": 1, "user_name": "陳怡君", "dept": "會計",
+  "os": "Windows 11 Pro", "os_family": "windows|macos", "hostname": "ACC-PC01", "app_version": "0.0.6",
+  "state": "online|off|lost", "activity": "active|idle|null", "off_reason": "shutdown|never|key_revoked|unbound|company_disabled|null",
+  "state_since": unix|null,          // when current state/activity began (閒置 25 分鐘 / 10:48 後沒有心跳)
+  "last_heartbeat_at": unix|null, "paused": false,
+  "backlog_mb": 42.5|null, "backlog_threshold_mb": 500,
+  "today_bytes": 195035136, "avg7_bytes": 252706816,      // avg over the last 7 days excluding today, days with uploads only
+  "last_upload_at": unix|null, "next_upload_at": unix|null,  // next only when online
+  "lights": { "perm": Light, "input": Light, "shot": Light, "app": Light, "url": Light },
+  "segments": [[start, end, "active"], …],
+  "needs_attention": true }
+```
+`GET /api/admin/devices/{id}` → DeviceSummary plus:
+```json
+{ "key": { "id": 3, "tail": "7Q2K", "status": "bound|unused|revoked" } | null,
+  "detached_at": unix|null,
+  "permissions": { "accessibility": {"ok": true, "since": unix|null}, … } | null,
+  "autostart": true|null, "password_set": true|null,
+  "settings": { …effective settings… }, "config_version": 12, "config_version_reported": 12,
+  "company_utc_offset_min": 480,
+  "recent_uploads": [ { "at": unix, "bytes": 44040192, "status": "complete|partial|failed", "note": "…" } ],   // newest first, ≤ 10
+  "events_today": [ Event, … ],
+  "commands": [ { "id": 5, "kind": "upload_now", "created_at": unix, "created_by": "M", "result_at": unix|null, "ok": true|null, "message": "…" } ],
+  "last_heartbeat_raw": { …the JSON body exactly as received… } | null }
+```
+- `POST /api/admin/devices/{id}/commands` `{kind: "upload_now|recheck|pause|resume"}` → `{id}`; device not online → 409 `device_offline`.
+- `GET /api/admin/devices/{id}/package-dates` → `[{ "date": "2026-12-07", "count": 9, "bytes": 195035136 }]` newest first.
+- `GET /api/admin/devices/{id}/packages?date=YYYY-MM-DD` → `[{ "upload_id", "package_id", "date", "bytes", "completed_at" }]`.
+- `GET /api/admin/devices/{id}/packages/{upload_id}/download` → the zip (`Content-Disposition: attachment`).
+- `GET /api/admin/devices/{id}/download?date=YYYY-MM-DD` → one zip (stored, no compression) containing every
+  package zip of that day: `<label>_<date>.zip` → `<package_id>.zip`, ….
+
+### 5.3 Alerts
+- `GET /api/admin/alerts?status=open|closed` → `[{ id, device_id, device_label, user_name, company_id, rule, item|null,
+  severity: "crit|warn", title, body, since, closed_at|null, closed_reason|null }]` (closed: last 30 days).
+- `POST /api/admin/alerts/{id}/close` → 200.
+- `GET /api/admin/badge` → `{ open_alerts }`.
+- `GET /api/admin/alert-rules?scope=all|company:<id>` → `{ scope, editable, rules: [ { key, on, severity, threshold|null,
+  options: [..]|null, unit: "min|MB|null", label, note|null, source: "all|company" } ] }`
+  (company admins: scope defaults to their company; `all` is readable but `editable:false`).
+- `PUT /api/admin/alert-rules?scope=…` `{ rules: { "<key>": { "on": bool, "threshold": n|null }, … } }` → same shape as GET.
+
+### 5.4 Uploads
+`GET /api/admin/uploads?range=24h|14d` →
+```json
+{ "now": unix, "range": "24h",
+  "buckets": [ { "start": unix, "end": unix, "by_company": { "1": 195035136, "2": 0 } } ],   // 24 hourly or 14 daily (platform time), oldest first, last = current (partial)
+  "devices": [ { "id", "label", "user_name", "company_id", "settings": {"upInterval","upWindow","bandwidth"},
+                 "state", "last_upload_at", "next_upload_at", "today_bytes", "backlog_mb", "avg7_bytes" } ],
+  "disk": { "total_bytes", "free_bytes", "uploads_bytes" } }      // platform: whole server; company admin: only uploads_bytes of own company (total/free null)
+```
+
+### 5.5 Remote settings
+`GET /api/admin/settings` →
+```json
+{ "editable_all": true,                 // false for company admins
+  "layers": { "all": {…complete…}, "company:1": {…partial…}, "device:7": {…partial…} },   // only visible scopes
+  "versions": { "all": 10, "company:1": 12 },
+  "companies": [ { "id", "short", "utc_offset_min" } ],
+  "devices": [ { "id", "label", "user_name", "company_id", "state" } ] }   // attached devices only
+```
+`POST /api/admin/settings/save` `{ "layers": { "company:1": {…}, "device:7": {…} } }` — each given layer REPLACES that
+layer (send `{}` to clear overrides). Validated; keys equal to the parent are dropped; versions bumped; a `setting` event
+with the diff is logged. → same shape as GET. Company admin sending `all` or another company → 403/404.
+
+### 5.6 Events
+`GET /api/admin/events?type=<type>&device_id=<id>&limit=200&before_id=<id>` → `[{ id, at, type, title, text,
+device_id|null, device_label|null, company_id|null, actor|null }]` newest first.
+
+### 5.7 Companies, admins, keys
+- `GET /api/admin/companies` → `[{ id, name, short, region, utc_offset_min, prefix, active, created_at, contact_name,
+  contact_email, admins: [{id, username, display_name, active, pending_setup}], key_counts: {bound, unused, revoked},
+  devices_online, devices_total }]` (company admin → only own).
+- `POST /api/admin/companies` (platform) `{ name, region: "TW|JP", prefix?: "TW", contact_name?, contact_email?,
+  admin_username, admin_display_name }` → `{ company, admin: {id, username}, setup_link }` (shown once).
+  `short` is derived: `name + "（台灣）"` / `name + "（日本）"`; offsets TW 480, JP 540; prefix default = region.
+- `PATCH /api/admin/companies/{id}` (platform) `{ name?, contact_name?, contact_email?, active? }`.
+  `active:false` → company admins cannot log in, devices get 401 `company_disabled`.
+- `POST /api/admin/companies/{id}/admins` (platform) `{ username, display_name }` → `{ admin, setup_link }`.
+- `POST /api/admin/admins/{id}/reset` (platform) → `{ setup_link }` (old password and sessions invalidated).
+- `GET /api/admin/companies/{id}/keys` → `[Key]`, `Key = { id, company_id, user_name, dept, tail, status: "unused|bound|revoked",
+  created_at, created_by, note, device: { id, label, hostname, os_family, state, activity, off_reason, last_heartbeat_at } | null }`
+  (`device` = currently bound device; for revoked keys the device it was bound to, if any).
+- `POST /api/admin/companies/{id}/keys` `{ user_name, dept? }` → `{ key: Key, connection_code }` (shown once).
+- `POST /api/admin/keys/{id}/revoke` → key `revoked`; its device token stops working (401 `key_revoked`).
+- `POST /api/admin/keys/{id}/enable` → back to `bound` (device still attached) or `unused`.
+- `POST /api/admin/keys/{id}/unbind` → device detached (401 `unbound` for that device), key → `unused` (same key value
+  works on a new machine).
+- `POST /api/admin/keys/{id}/regenerate` (only `unused`) → `{ key, connection_code }`; old key value stops working.
+- `PATCH /api/admin/keys/{id}` `{ user_name?, dept?, note? }`.
+All key operations log a `key` event with the actor.
+
+### 5.8 Server info
+`GET /api/admin/server` → `{ version, public_ip, public_port, admin_url, fingerprint_b32, fingerprint_hex,
+cert_not_after, connection_prefix: "fde://<ip>:<port>", started_at, devices_total, disk: {...} (platform only) }`.
+
+---------------------------------------------------------------------------------------------------
+
+## 5.9 Status codes not spelled out above
+Create endpoints return 200. Regenerate on a non-unused key → 409 `not_unused`; enable on a non-revoked key → 409
+`not_revoked`; unbind without a device → 409 `not_bound`. PUT to a completed upload → 409 `already_complete`; a chunk
+over 8 MiB → 413 `chunk_too_large` (whole chunk discarded); a chunk that would pass `size` → 400 `too_much_data`
+(whole chunk discarded); only a dropped connection keeps a partial chunk. Heartbeat body > 256 KB → 413. A `silent`
+alert opens only after the light has been red/yellow for ≥ the rule's minutes; manual 「標為已處理」 suppresses the
+same alert until its condition clears once. `GET /api/admin/server` works for company admins (`disk` null).
+
+## 6. Web UI routes (hash)
+`#overview` · `#device/<id>` · `#alerts` · `#uploads` · `#settings[/<scope>]` · `#events` · `#accounts[/<company_id>]`
+· `#server` · `#login` · `#setup/<token>` · `#password` (forced change). Static files are served with
+`Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'`
+→ no inline `<script>`, no inline event handlers (`onclick=`), no external URLs.

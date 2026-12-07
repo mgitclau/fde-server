@@ -1,0 +1,22 @@
+# FDE Server - Docker Compose (method B)
+#
+#   FDE_PUBLIC_IP=203.0.113.10 docker compose up -d
+#   docker compose exec fde-server /fde-server admin create --username admin
+#   docker compose exec fde-server /fde-server info
+#
+# FDE_PUBLIC_IP : the IP that FDE Recorder connects to (required)
+# FDE_PORT      : host port, default 443
+services:
+  fde-server:
+    image: ghcr.io/mgitclau/fde-server:latest
+    restart: unless-stopped
+    ports:
+      - "${FDE_PORT:-443}:8443"
+    environment:
+      FDE_PUBLIC_IP: ${FDE_PUBLIC_IP:?請設定 FDE_PUBLIC_IP}
+      FDE_PUBLIC_PORT: ${FDE_PORT:-443}
+    volumes:
+      - fde-data:/data
+
+volumes:
+  fde-data:
