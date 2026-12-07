@@ -60,12 +60,13 @@ jobs:
           chmod 0755 "dist/fde-server-linux-${{ matrix.arch }}"
           # the runner has the same CPU architecture, so the binary can run here
           "dist/fde-server-linux-${{ matrix.arch }}" --version
-          # a static binary makes ldd fail with "not a dynamic executable"
-          if ldd "dist/fde-server-linux-${{ matrix.arch }}" >/dev/null 2>&1; then
-            echo "binary is not statically linked" >&2
-            ldd "dist/fde-server-linux-${{ matrix.arch }}" || true
-            exit 1
-          fi
+          # must be a static executable (glibc's ldd prints "statically linked" for static-pie and exits 0, so use file)
+          info="$(file -b "dist/fde-server-linux-${{ matrix.arch }}")"
+          echo "$info"
+          case "$info" in
+            *"statically linked"*|*"static-pie linked"*) ;;
+            *) echo "binary is not statically linked" >&2; exit 1 ;;
+          esac
 
       - uses: actions/upload-artifact@v4
         with:
