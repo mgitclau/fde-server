@@ -675,7 +675,8 @@ mk_key "$A_ID" "指紋測試-$TS" "IT" || die "key for fp test" "x"
 K4_ID=$KID; K4_CODE=$KCODE
 BADFP1=AAAAAAAAAAAAAAAAAAAAAAAAAA
 BADFP2=$(python3 -I -c 'import sys; f=sys.argv[1]; print(("B" if f[0]=="A" else "A")+f[1:])' "$FP")
-BADFP3=$(python3 -I -c 'import sys; f=sys.argv[1]; print(f[:-1]+("B" if f[-1]=="A" else "A"))' "$FP")
+# the last base32 char of a 16-byte value only has 3 significant bits: stay canonical (A E I M Q U Y 4)
+BADFP3=$(python3 -I -c 'import sys; f=sys.argv[1]; print(f[:-1]+("E" if f[-1]=="A" else "A"))' "$FP")
 for bf in "$BADFP1" "$BADFP2" "$BADFP3"; do
   BADCODE=${K4_CODE%%fp=*}fp=$bf
   simx "enroll with fp=$bf -> exit 20" 20 enroll --code "$BADCODE" --machine "e2e-fp-$TS" --state "$TMP/fpbad.json"

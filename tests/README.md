@@ -60,5 +60,7 @@ tests/vm-resilience.sh ubuntu@192.168.64.5 ~/.ssh/fde_vm 192.168.64.5 443
 `sudo reboot` the VM -> waits for a new boot id, service active, HTTPS answers, certificate unchanged;
 then `sudo kill -9 <MainPID>` three times -> systemd must restart it (new PID, HTTPS answers) within 10 s each.
 Needs passwordless `sudo` for the ssh user. Env: `FDE_SERVICE`, `SSH_OPTS`, `BOOT_TIMEOUT`, `KILL_LIMIT`.
-Docker variant: set `FDE_DOCKER_CONTAINER=<name>` to also `docker kill` the container and wait for
-`restart: unless-stopped` to bring it back.
+Docker install: set `FDE_DOCKER_CONTAINER=<container name>` (needs `sudo docker` for the ssh user). The same checks run
+against the container: reboot -> docker restarts it (`restart: unless-stopped`); `kill -9` of the container's
+process -> docker restarts it. (`docker kill` is deliberately not used: current Docker treats it as a manual stop
+and then does not apply the restart policy.)

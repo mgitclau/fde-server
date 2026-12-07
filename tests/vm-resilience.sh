@@ -10,7 +10,9 @@
 # Env (optional):
 #   FDE_SERVICE=fde-server          systemd unit name
 #   SSH_OPTS="-p 2222"              extra ssh options
-#   FDE_DOCKER_CONTAINER=name       also run the Docker variant: `docker kill` + restart: unless-stopped
+#   FDE_DOCKER_CONTAINER=name       Docker install (method B): test the container instead of a systemd unit
+#                                   (reboot -> docker brings it back; kill -9 of the container's process ->
+#                                   restart: unless-stopped. `docker kill` itself is NOT used: it counts as a manual stop)
 #   BOOT_TIMEOUT=300                seconds to wait for the VM to come back after reboot
 #   KILL_LIMIT=10                   seconds allowed for systemd to restart a killed service
 #
@@ -38,27 +40,50 @@ vm() { ssh -i "$KEY" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHo
 https_code() { curl -sk --max-time 5 -o /dev/null -w '%{http_code}' "$URL/api/admin/me" 2>/dev/null; }
 https_ok() { local c; c=$(https_code); [ "$c" = 401 ] || [ "$c" = 200 ]; }   # 401 login_required = the app itself answered
 cert_fp() { echo | openssl s_client -connect "$HOST:$PORT" 2>/dev/null | openssl x509 -outform der 2>/dev/null | openssl dgst -sha256 -r 2>/dev/null | cut -d' ' -f1; }
-main_pid() { vm "systemctl show -p MainPID --value $SERVICE" 2>/dev/null | tr -d '[:space:]'; }
-is_active() { [ "$(vm "systemctl is-active $SERVICE" 2>/dev/null | tr -d '[:space:]')" = active ]; }
+DOCKER=${FDE_DOCKER_CONTAINER:-}
+if [ -n "$DOCKER" ]; then
+  # Docker mode: "main pid" = host pid of the container's process (changes on every restart)
+  main_pid() { vm "sudo docker inspect -f '{{.State.Pid}}' $DOCKER" 2>/dev/null | tr -d '[:space:]'; }
+  is_active() { [ "$(vm "sudo docker inspect -f '{{.State.Running}}' $DOCKER" 2>/dev/null | tr -d '[:space:]')" = true ]; }
+  # NOTE: `docker kill` counts as a manual stop in current Docker (restart policy is then ignored), so crash the
+  # process from the host instead -- that is what a real crash looks like to dockerd.
+  svc_kill() { vm "sudo kill -9 $1" >/dev/null 2>&1; }
+  SERVICE_DESC="docker container $DOCKER"
+else
+  main_pid() { vm "systemctl show -p MainPID --value $SERVICE" 2>/dev/null | tr -d '[:space:]'; }
+  is_active() { [ "$(vm "systemctl is-active $SERVICE" 2>/dev/null | tr -d '[:space:]')" = active ]; }
+  svc_kill() { vm "sudo kill -9 $1" >/dev/null 2>&1; }
+  SERVICE_DESC="service $SERVICE"
+fi
 boot_id() { vm 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null | tr -d '[:space:]'; }
 now_s() { date +%s; }
 
-echo "vm-resilience: $TARGET  service=$SERVICE  $URL"
+echo "vm-resilience: $TARGET  $SERVICE_DESC  $URL"
 
 echo "== baseline"
 BOOT0=$(boot_id)
 [ -n "$BOOT0" ] || die "ssh to $TARGET" "cannot run a command (key, user, firewall?)"
 pass "ssh to the VM works"
-if is_active; then pass "service $SERVICE is active"; else die "service $SERVICE is active" "systemctl is-active says: $(vm "systemctl is-active $SERVICE" 2>&1)"; fi
-EN=$(vm "systemctl is-enabled $SERVICE" 2>/dev/null | tr -d '[:space:]')
-if [ "$EN" = enabled ]; then pass "service is enabled at boot"; else fail "service is enabled at boot" "is-enabled says '$EN'"; fi
+if is_active; then pass "$SERVICE_DESC is running"; else die "$SERVICE_DESC is running" "not running"; fi
+if [ -n "$DOCKER" ]; then
+  EN=$(vm "systemctl is-enabled docker" 2>/dev/null | tr -d '[:space:]')
+  if [ "$EN" = enabled ]; then pass "docker daemon is enabled at boot"; else fail "docker daemon is enabled at boot" "is-enabled says '$EN'"; fi
+else
+  EN=$(vm "systemctl is-enabled $SERVICE" 2>/dev/null | tr -d '[:space:]')
+  if [ "$EN" = enabled ]; then pass "service is enabled at boot"; else fail "service is enabled at boot" "is-enabled says '$EN'"; fi
+fi
 if https_ok; then pass "HTTPS answers ($(https_code))"; else die "HTTPS answers" "HTTP code '$(https_code)' on $URL"; fi
 FP0=$(cert_fp)
 [ -n "$FP0" ] && pass "certificate sha256 recorded" || fail "certificate sha256 recorded" "empty"
 PID0=$(main_pid)
 case $PID0 in ''|0|*[!0-9]*) die "MainPID known" "got '$PID0'" ;; *) pass "MainPID is $PID0" ;; esac
-RESTART=$(vm "systemctl show -p Restart --value $SERVICE" 2>/dev/null | tr -d '[:space:]')
-case $RESTART in always|on-failure|on-abnormal|on-abort) pass "unit has Restart=$RESTART" ;; *) fail "unit has Restart=always/on-failure" "Restart='$RESTART'" ;; esac
+if [ -n "$DOCKER" ]; then
+  RESTART=$(vm "sudo docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' $DOCKER" 2>/dev/null | tr -d '[:space:]')
+  case $RESTART in always|unless-stopped|on-failure) pass "container restart policy is $RESTART" ;; *) fail "container restart policy is unless-stopped/always" "policy='$RESTART'" ;; esac
+else
+  RESTART=$(vm "systemctl show -p Restart --value $SERVICE" 2>/dev/null | tr -d '[:space:]')
+  case $RESTART in always|on-failure|on-abnormal|on-abort) pass "unit has Restart=$RESTART" ;; *) fail "unit has Restart=always/on-failure" "Restart='$RESTART'" ;; esac
+fi
 
 echo "== reboot"
 vm 'sudo reboot' >/dev/null 2>&1 &
@@ -77,7 +102,7 @@ while [ $(($(now_s) - T1)) -lt 120 ]; do
   if is_active && https_ok; then ok=1; break; fi
   sleep 2
 done
-if [ "$ok" = 1 ]; then pass "after reboot: service active and HTTPS answers ($(($(now_s) - T1)) s after ssh came back)"; else fail "after reboot: service active and HTTPS answers" "active=$(vm "systemctl is-active $SERVICE" 2>&1) http=$(https_code)"; fi
+if [ "$ok" = 1 ]; then pass "after reboot: $SERVICE_DESC is running and HTTPS answers ($(($(now_s) - T1)) s after ssh came back)"; else fail "after reboot: $SERVICE_DESC is running and HTTPS answers" "running=$(is_active && echo yes || echo no) http=$(https_code)"; fi
 PID1=$(main_pid)
 case $PID1 in ''|0|*[!0-9]*) fail "after reboot: MainPID" "got '$PID1'" ;; *) pass "after reboot: MainPID is $PID1" ;; esac
 FP1=$(cert_fp)
@@ -87,7 +112,7 @@ echo "== kill -9"
 for round in 1 2 3; do
   OLD=$(main_pid)
   case $OLD in ''|0|*[!0-9]*) fail "kill round $round: MainPID" "got '$OLD'"; break ;; esac
-  vm "sudo kill -9 $OLD" >/dev/null 2>&1
+  svc_kill "$OLD"
   T=$(now_s); new=; ok=0
   while [ $(($(now_s) - T)) -le 30 ]; do
     new=$(main_pid)
@@ -98,36 +123,16 @@ for round in 1 2 3; do
   done
   el=$(($(now_s) - T))
   if [ "$ok" = 1 ] && [ "$el" -le "$KILL_LIMIT" ]; then
-    pass "kill -9 round $round: restarted by systemd in ${el}s (pid $OLD -> $new), HTTPS answers"
+    pass "kill -9 round $round: restarted automatically in ${el}s (pid $OLD -> $new), HTTPS answers"
   elif [ "$ok" = 1 ]; then
     fail "kill -9 round $round: restart within ${KILL_LIMIT}s" "took ${el}s (pid $OLD -> $new)"
   else
-    fail "kill -9 round $round: restart" "not back after ${el}s; active=$(vm "systemctl is-active $SERVICE" 2>&1) pid=$new http=$(https_code)"
+    fail "kill -9 round $round: restart" "not back after ${el}s; running=$(is_active && echo yes || echo no) pid=$new http=$(https_code)"
     break
   fi
   sleep 3
 done
 FP2=$(cert_fp)
 if [ -n "$FP2" ] && [ "$FP2" = "$FP0" ]; then pass "certificate unchanged after the kills"; else fail "certificate unchanged after the kills" "before=$FP0 after=$FP2"; fi
-
-if [ -n "${FDE_DOCKER_CONTAINER:-}" ]; then
-  echo "== docker (container $FDE_DOCKER_CONTAINER)"
-  C=$FDE_DOCKER_CONTAINER
-  S0=$(vm "sudo docker inspect -f '{{.State.StartedAt}}' $C" 2>/dev/null | tr -d '[:space:]')
-  POL=$(vm "sudo docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' $C" 2>/dev/null | tr -d '[:space:]')
-  if [ -n "$S0" ]; then
-    [ "$POL" = unless-stopped ] || [ "$POL" = always ] && pass "container restart policy is $POL" || fail "container restart policy" "'$POL' (want unless-stopped)"
-    vm "sudo docker kill $C" >/dev/null 2>&1
-    T=$(now_s); ok=0
-    while [ $(($(now_s) - T)) -le 60 ]; do
-      S1=$(vm "sudo docker inspect -f '{{.State.StartedAt}}' $C" 2>/dev/null | tr -d '[:space:]')
-      if [ -n "$S1" ] && [ "$S1" != "$S0" ] && https_ok; then ok=1; break; fi
-      sleep 1
-    done
-    if [ "$ok" = 1 ]; then pass "docker kill: container restarted and HTTPS answers in $(($(now_s) - T)) s"; else fail "docker kill: container restarted" "no restart in 60 s"; fi
-  else
-    fail "docker container $C exists" "docker inspect gave nothing"
-  fi
-fi
 
 finish

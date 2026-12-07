@@ -132,7 +132,11 @@ fn info(cfg: &Config, as_json: bool) -> CliResult {
         println!("憑證指紋：{}", tls.fp_b32);
         println!("（完整 SHA-256：{}）", tls.fp_hex);
         println!("資料夾：{}", cfg.data_dir.display());
-        println!("設定檔：{}", cfg.config_path.display());
+        if cfg.config_path.exists() {
+            println!("設定檔：{}", cfg.config_path.display());
+        } else {
+            println!("設定檔：（沒有，使用環境變數 FDE_*）");
+        }
         if cfg.public_ip.is_none() {
             println!("注意：還沒設定 public_ip");
         }

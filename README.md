@@ -8,7 +8,7 @@ FDE Server 是 FDE Recorder 桌面軟體的後端，整個服務就是**一個�
 
 ## 需求
 
-- Ubuntu 22.04 / 24.04（x86_64 或 ARM64）；方法 B 只需要 Docker 與 Docker Compose v2
+- Ubuntu 22.04 / 24.04（x86_64 或 ARM64）；方法 B 只需要 Docker 與 Docker Compose v2（Ubuntu 可用 `sudo apt-get install -y docker.io docker-compose-v2`，或依 Docker 官方文件安裝）
 - 一個固定的 IP（在 NAT 後面請使用對外的公開 IP，並做好埠轉發）
 - 防火牆／雲端安全群組開放 **TCP 443**（可改，見常見問題）
 
@@ -71,6 +71,8 @@ curl -fsSL https://raw.githubusercontent.com/mgitclau/fde-server/main/install.sh
 ## B. Docker Compose
 
 映像檔在 `ghcr.io/mgitclau/fde-server`（x86 與 ARM 都有）。容器內部用 8443，對外埠由 `FDE_PORT` 決定（預設 443）。
+
+> 下面的 `docker` 指令沒有加 `sudo`：一般帳號請先執行 `sudo usermod -aG docker $USER` 並重新登入，或在每個 `docker` 指令前自己加 `sudo`。
 
 ### 1. 安裝
 
@@ -191,6 +193,7 @@ sudo userdel fde-server
 ```bash
 sudo systemctl stop fde-server
 sudo tar czf "fde-backup-$(date +%F).tgz" /var/lib/fde-server /etc/fde-server
+sudo chmod 600 fde-backup-*.tgz            # 裡面有憑證私鑰，只讓擁有者讀
 sudo systemctl start fde-server
 ```
 
@@ -203,6 +206,7 @@ docker compose stop
 docker volume ls | grep fde-data          # 找出 volume 名稱，通常是 <資料夾名>_fde-data
 docker run --rm -v <volume 名稱>:/data -v "$PWD":/backup busybox \
   tar czf /backup/fde-backup.tgz -C /data .
+sudo chmod 600 fde-backup.tgz              # 裡面有憑證私鑰，只讓擁有者讀
 docker compose start
 ```
 
