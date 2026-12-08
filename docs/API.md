@@ -1,8 +1,12 @@
-# FDE Server — Interface Contract (v0.0.1)
+# FDE Server — Interface Contract (v0.0.6)
 
 This file is the single source of truth shared by the server core, the admin web UI,
 the deployment scripts, the simulated client and the real client (FDE Recorder v0.0.6).
 If something here is ambiguous, ask; don't guess differently in two places.
+
+Version history: v0.0.1 first release. **v0.0.6** (server and client share version numbers from now on; the server
+skipped 0.0.2–0.0.5): the device API (§3) is unchanged. New: upload retention (§4.7), the server disk alert (§4.8),
+`410 expired` for days past retention (§5.2), server alerts in §5.3, the retention setting (§5.8) and test hooks (§5.10).
 
 - One binary `fde-server` (Rust, axum + tokio, SQLite via rusqlite, rustls, rcgen, argon2).
 - The admin web UI is static files in `web/`, embedded into the binary (rust-embed) and served at `/`.
@@ -43,6 +47,10 @@ Every key can be overridden by env: `FDE_PUBLIC_IP`, `FDE_PORT`, `FDE_PUBLIC_POR
 `FDE_DATA_DIR`, `FDE_DISPLAY_UTC_OFFSET_MIN`. Env wins over the file. A missing config file is fine
 if the env provides `public_ip` (this is how Docker runs). `serve` refuses to start without `public_ip`.
 
+Test only: env `FDE_TEST_HOOKS=1` enables `/api/admin/test/*` (§5.10) so the end-to-end test can run the daily
+cleanup at once and fake the free disk space. Never set it on a real server (it is off unless the env says `1`).
+The upload retention setting (§4.7) is NOT in the config file; it is stored in the database and changed in the admin UI.
+
 ### 2.2 Data directory (`data_dir`)
 ```
 fde.db                SQLite (WAL)
@@ -65,7 +73,7 @@ fde-server admin create --username U [--display-name N] [--password P] [--json]
                                              change it at first login. Fails (exit 3) if U exists.
 fde-server admin reset-password --username U [--json]   new one-time password (must change at login)
 fde-server admin list [--json]               list admin accounts
-fde-server --version                          prints "fde-server 0.0.1"
+fde-server --version                          prints "fde-server 0.0.6"
 ```
 `info --json` → `{"version","public_ip","port","public_port","admin_url","fingerprint_b32","fingerprint_hex","data_dir","config_path"}`
 `admin create --json` / `reset-password --json` → `{"username","password"}` (`password` null if given on the command line)
@@ -185,7 +193,11 @@ A package is one zip file produced by the client. `package_id` is client-chosen,
 - Same `package_id` already known with same size+sha256 → returns the existing upload (resume point in `received`;
   `status:"complete"` means the client may delete its local copy).
 - Same `package_id` with different size/sha → 409 `package_conflict`.
-- `size` > 4 GiB → 413 `too_large`. Not enough disk (free < size + 1 GiB) → 507 `insufficient_storage`.
+- `size` > 4 GiB → 413 `too_large`. Not enough disk (free < size + every unfinished upload's remaining bytes + 1 GiB)
+  → 507 `insufficient_storage` (unchanged in v0.0.6: the client keeps the package queued, its backlog grows, and it
+  retries later).
+- `date` is the package's record date (client local). Any valid date is accepted, also one already past the server's
+  retention (§4.7); such a package is stored and then deleted at the next daily cleanup.
 
 `PUT /api/v1/uploads/{upload_id}?offset=N`  body = raw bytes (`application/octet-stream`), ≤ `max_chunk` (8 MiB)
 - `N` must equal the current `received`, else 409 `{"error":"offset_mismatch","received":R}`.
@@ -257,7 +269,10 @@ Rules are layered like settings: platform layer `all` + optional per-company ove
 At most one OPEN alert per (device, rule, item). Alerts auto-close when the condition clears
 (`closed_reason` e.g. 「10:12 自動恢復」, 「10:06 軟體重新開啟，自動結束」, 「已更新到 0.0.6」), or manually
 (「標為已處理」 by a user → `closed_reason` 「<name> 標為已處理」). `quit` closes when the app starts again.
-Evaluation runs on every heartbeat and every 30 s in the background. No email/LINE in v0.0.1.
+Evaluation runs on every heartbeat and every 30 s in the background. No email/LINE (not in v0.0.6 either).
+
+Besides these per-device rules there is one **server alert**, `disk` (§4.8): not configurable, always on, attached to the
+server instead of a device, and visible only to platform admins.
 
 ### 4.5 Remote settings — three layers
 Layers: `all` (platform defaults, complete object) → `company:<id>` (partial) → `device:<id>` (partial).
@@ -290,6 +305,31 @@ window; `upInterval = 1440` → a single tick at 18:00 (1080) if inside the wind
 (「A 公司 5 台完成上傳，共 186 MB」); failures per device. Setting changes record actor + a readable diff
 (「M 修改「B 社（日本）」：複製的文字內容 → 關閉」). Visibility: device/company events → that company + platform;
 events with company_id null → platform only.
+
+### 4.7 Upload retention (v0.0.6)
+- One value for the whole server, set by platform admins only (§5.8): **30 / 90 / 180 / 365 days or 0 = 永久 (forever)**,
+  default **180**. Stored in the database (`meta.retention_days`); a server upgraded from v0.0.1 starts at 180.
+- Counted by the package's record **`date`** (§3.4), not by when it was uploaded. Today = platform time
+  (`display_utc_offset_min`). `keep_from` = today − N days; a package with `date < keep_from` is past retention
+  (example: N = 180 on 2026-12-08 → keep_from 2026-06-11; 2026-06-10 is deleted, 2026-06-11 is kept).
+- **Daily cleanup at 03:00 platform time** (background loop; if the server was down at 03:00 it runs right after start-up).
+  It deletes every complete package past retention — the zip file (and the folders left empty) **and** its `uploads` row.
+  Unfinished (`partial`) uploads are not touched (they are dropped after 7 days without progress, as before).
+  Changing the setting does not delete anything by itself; the next daily cleanup applies it.
+- When the cleanup deleted something it writes ONE event (`type:"upload"`, title 「過期資料清理」, company_id null →
+  platform only), e.g. 「依保留天數（180 天）刪除記錄日期在 2026-06-11 之前的 12 包、3.21 GB；現在最早的資料是 2026-06-15」
+  (or 「…伺服器上已經沒有上傳資料」). Files that could not be deleted keep their row, are counted in the text and retried
+  the next day. A change of the setting writes a `setting` event (company_id null) with the actor.
+- Admin download of a day past retention that has nothing left → **410 `expired`** 「已超過保留期，已刪除」 (§5.2).
+
+### 4.8 Server disk alert (v0.0.6)
+- `line` = max(**20 GiB**, **10 %** of the disk holding `data_dir`) (GiB; the UI shows it as 「20 GB」).
+- free < line → open alert `rule:"disk"`, severity `crit`, title 「伺服器硬碟空間不足」, body with the free space and the line;
+  the body is refreshed while it stays open. free ≥ line → closes by itself (`closed_reason` 「HH:MM 空間已恢復（剩 X GB）」).
+  Checked every 30 s. Opening writes an `alert` event with company_id and device_id null (platform only).
+- Stored in `alerts` with `device_id = company_id = 0` (no device). Company admins never see it (lists, badge, events).
+  「標為已處理」 (platform only) suppresses it until the disk has recovered once, like every other alert.
+- Uploads are still refused with 507 when the space really runs out (§3.4); the alert is the early warning.
 
 ---------------------------------------------------------------------------------------------------
 
@@ -358,11 +398,16 @@ Conventions
 - `GET /api/admin/devices/{id}/packages/{upload_id}/download` → the zip (`Content-Disposition: attachment`).
 - `GET /api/admin/devices/{id}/download?date=YYYY-MM-DD` → one zip (stored, no compression) containing every
   package zip of that day: `<label>_<date>.zip` → `<package_id>.zip`, ….
+- v0.0.6: for a `date` past retention (§4.7) with no package left, both `packages?date=` and `download?date=` answer
+  **410** `{"error":"expired","message":"已超過保留期，已刪除"}`. A day inside retention without data stays `200 []` /
+  `404`. A deleted package's own download link → 404. The UI checks `packages?date=` before starting a download and
+  shows the message instead of downloading an error.
 
 ### 5.3 Alerts
-- `GET /api/admin/alerts?status=open|closed` → `[{ id, device_id, device_label, user_name, company_id, rule, item|null,
-  severity: "crit|warn", title, body, since, closed_at|null, closed_reason|null }]` (closed: last 30 days).
-- `POST /api/admin/alerts/{id}/close` → 200.
+- `GET /api/admin/alerts?status=open|closed` → `[{ id, scope: "device|server", device_id, device_label, user_name, company_id,
+  rule, item|null, severity: "crit|warn", title, body, since, closed_at|null, closed_reason|null }]` (closed: last 30 days).
+  `scope:"server"` (v0.0.6, rule `disk`, platform admins only): `device_id`, `device_label`, `user_name`, `company_id` are null.
+- `POST /api/admin/alerts/{id}/close` → 200. A server alert as company admin → 404.
 - `GET /api/admin/badge` → `{ open_alerts }`.
 - `GET /api/admin/alert-rules?scope=all|company:<id>` → `{ scope, editable, rules: [ { key, on, severity, threshold|null,
   options: [..]|null, unit: "min|MB|null", label, note|null, source: "all|company" } ] }`
@@ -376,7 +421,8 @@ Conventions
   "buckets": [ { "start": unix, "end": unix, "by_company": { "1": 195035136, "2": 0 } } ],   // 24 hourly or 14 daily (platform time), oldest first, last = current (partial)
   "devices": [ { "id", "label", "user_name", "company_id", "settings": {"upInterval","upWindow","bandwidth"},
                  "state", "last_upload_at", "next_upload_at", "today_bytes", "backlog_mb", "avg7_bytes" } ],
-  "disk": { "total_bytes", "free_bytes", "uploads_bytes" } }      // platform: whole server; company admin: only uploads_bytes of own company (total/free null)
+  "disk": { "total_bytes", "free_bytes", "uploads_bytes", "alert_threshold_bytes", "low", "alert" } }
+        // platform: whole server (+ v0.0.6 alert fields, see §5.8); company admin: only uploads_bytes of own company (the rest null/absent)
 ```
 
 ### 5.5 Remote settings
@@ -421,7 +467,25 @@ All key operations log a `key` event with the actor.
 
 ### 5.8 Server info
 `GET /api/admin/server` → `{ version, public_ip, public_port, admin_url, fingerprint_b32, fingerprint_hex,
-cert_not_after, connection_prefix: "fde://<ip>:<port>", started_at, devices_total, disk: {...} (platform only) }`.
+cert_not_after, connection_prefix: "fde://<ip>:<port>", started_at, devices_total, disk, retention, test_hooks }`.
+`disk`, `retention` are null and `test_hooks` false for company admins. Platform admins get:
+```json
+"disk": { "total_bytes": 214748364800, "free_bytes": 16106127360, "uploads_bytes": 9663676416,
+          "alert_threshold_bytes": 21474836480,          // max(20 GiB, 10 % of total) — §4.8
+          "low": true,                                    // free < alert_threshold_bytes
+          "alert": { "id": 41, "since": 1796695200, "severity": "crit" } | null },   // the open disk alert
+"retention": {
+  "days": 180, "default_days": 180, "options": [30, 90, 180, 365, 0],   // 0 = 永久
+  "keep_from": "2026-06-11" | null,          // first record date kept (null = forever)
+  "earliest_date": "2026-11-20" | null,      // oldest record date stored now
+  "stored": { "packages": 1234, "bytes": 9663676416 },
+  "cleanup_time": "03:00", "next_run_at": 1796763600,
+  "last_run": { "at", "days", "keep_from", "packages", "bytes", "failed", "earliest_date" } | null,
+  "impact": [ { "days": 30, "keep_from": "2026-11-08", "packages": 310, "bytes": 2147483648 }, … ] },  // what each option would delete now
+"test_hooks": false
+```
+`PUT /api/admin/server/retention` (platform; v0.0.6) `{ "days": 30|90|180|365|0 }` → the `retention` object above.
+Other values → 400. Logs a `setting` event when the value changes. Company admin → 403.
 
 ---------------------------------------------------------------------------------------------------
 
@@ -432,6 +496,12 @@ over 8 MiB → 413 `chunk_too_large` (whole chunk discarded); a chunk that would
 (whole chunk discarded); only a dropped connection keeps a partial chunk. Heartbeat body > 256 KB → 413. A `silent`
 alert opens only after the light has been red/yellow for ≥ the rule's minutes; manual 「標為已處理」 suppresses the
 same alert until its condition clears once. `GET /api/admin/server` works for company admins (`disk` null).
+
+## 5.10 Test hooks (v0.0.6; only with env `FDE_TEST_HOOKS=1`, platform admins only; otherwise 404)
+- `POST /api/admin/test/cleanup` → runs the daily retention cleanup now → `{ at, days, keep_from, packages, bytes, failed, earliest_date }`.
+- `POST /api/admin/test/disk` `{ "total_bytes"?: n, "free_bytes"?: n }` → from now on the server uses these numbers instead of
+  the real disk (alert, 507 check, server info); `{}` = real numbers again. Evaluates the disk alert at once and answers
+  with the `disk` object of §5.8. Lives in memory only (a restart resets it).
 
 ## 6. Web UI routes (hash)
 `#overview` · `#device/<id>` · `#alerts` · `#uploads` · `#settings[/<scope>]` · `#events` · `#accounts[/<company_id>]`

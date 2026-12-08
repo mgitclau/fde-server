@@ -152,7 +152,7 @@ async function loadPkgDates(id) {
     const dates = await api(`/devices/${id}/package-dates`);
     if (dv.id !== id) return;
     dv.dates = dates || [];
-    if (dv.dates.length && !dv.date) dv.date = dv.dates[0].date;
+    if (dv.dates.length && !dv.dates.some(x => x.date === dv.date)) dv.date = dv.dates[0].date;
     drawDl();
     if (dv.date) loadPkgs(id, dv.date);
   } catch (e) { if (dv.id === id && !isRedirectErr(e)) { dv.dates = []; dv.dlErr = e.message; drawDl(); } }
@@ -163,8 +163,30 @@ async function loadPkgs(id, date) {
     const list = await api(`/devices/${id}/packages?date=${encodeURIComponent(date)}`);
     if (dv.id !== id) return;
     dv.pkgs[date] = list || []; drawDl();
-  } catch (e) { if (dv.id === id && !isRedirectErr(e)) { dv.pkgs[date] = []; toastErr(e); drawDl(); } }
+  } catch (e) {
+    if (dv.id !== id || isRedirectErr(e)) return;
+    if (e.code === 'expired') { dv.pkgs[date] = 'expired'; drawDl(); return; }
+    dv.pkgs[date] = []; toastErr(e); drawDl();
+  }
 }
+/* 過了保留期的資料已被伺服器刪除：下載前先問一下這一天還在不在，不在就說明，不要下載出一個錯誤檔 */
+ACT.dl = async (t, v, e) => {
+  if (e) e.preventDefault();
+  const id = dv.id, date = t.dataset.date, href = t.getAttribute('href');
+  try {
+    const list = await api(`/devices/${id}/packages?date=${encodeURIComponent(date)}`);
+    if (!list || !list.length || (t.dataset.upload && !list.some(p => p.upload_id === t.dataset.upload))) {
+      toast('這份資料已經不在伺服器上了。'); dv.pkgs[date] = list || []; dv.dates = null; loadPkgDates(id); return;
+    }
+  } catch (err) {
+    if (isRedirectErr(err)) return;
+    if (err.code === 'expired') {
+      toast('已超過保留期，已刪除'); dv.pkgs[date] = 'expired'; dv.dates = null; loadPkgDates(id); return;
+    }
+    throw err;
+  }
+  const a = document.createElement('a'); a.href = href; a.download = ''; document.body.appendChild(a); a.click(); a.remove();
+};
 function dateLabel(s) {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s || ''); if (!m) return s || '';
   const wd = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])).getUTCDay();
@@ -181,16 +203,17 @@ function dlHtml() {
   const id = dv.id, dates = dv.dates;
   let body;
   if (dates == null) body = loadingHtml();
-  else if (!dates.length) body = `<div class="empty" style="padding:18px 8px">${dv.dlErr ? esc(dv.dlErr) : '這台電腦還沒有上傳過資料。'}</div>`;
+  else if (!dates.length) body = `<div class="empty" style="padding:18px 8px">${dv.dlErr ? esc(dv.dlErr) : '伺服器上沒有這台電腦的資料（還沒上傳過，或已超過保留期被刪除）。'}</div>`;
   else {
     const cur = dates.find(x => x.date === dv.date) || dates[0];
     const off = dv.d ? dv.d.company_utc_offset_min : null;
     const opts = dates.map(x => `<option value="${esc(x.date)}"${x.date === cur.date ? ' selected' : ''}>${esc(dateLabel(x.date))} · ${nf(x.count)} 包 · ${fmtSize(x.bytes)}</option>`).join('');
     const pk = dv.pkgs[cur.date];
     const rows = pk == null ? '<tr><td colspan="3" class="empty">載入中…</td></tr>'
-      : pk.length ? pk.slice().sort((a, b) => (a.completed_at || 0) - (b.completed_at || 0)).map(p => `<tr><td class="nowrap">${p.completed_at != null ? when(p.completed_at) + localSuffix(p.completed_at, off) : '—'}<span class="cell-sub mono">${esc(p.package_id)}</span></td><td class="n">${fmtSize(p.bytes)}</td><td class="n"><a href="/api/admin/devices/${id}/packages/${encodeURIComponent(p.upload_id)}/download" download>下載</a></td></tr>`).join('')
+      : pk === 'expired' ? '<tr><td colspan="3" class="empty">已超過保留期，已刪除</td></tr>'
+      : pk.length ? pk.slice().sort((a, b) => (a.completed_at || 0) - (b.completed_at || 0)).map(p => `<tr><td class="nowrap">${p.completed_at != null ? when(p.completed_at) + localSuffix(p.completed_at, off) : '—'}<span class="cell-sub mono">${esc(p.package_id)}</span></td><td class="n">${fmtSize(p.bytes)}</td><td class="n"><a href="/api/admin/devices/${id}/packages/${encodeURIComponent(p.upload_id)}/download" download data-act="dl" data-date="${esc(cur.date)}" data-upload="${esc(p.upload_id)}">下載</a></td></tr>`).join('')
       : '<tr><td colspan="3" class="empty">這一天沒有資料</td></tr>';
-    body = `<div class="dl-row"><select data-dl-date aria-label="選擇日期">${opts}</select><a class="btn primary" href="/api/admin/devices/${id}/download?date=${encodeURIComponent(cur.date)}" download>下載這一天（${nf(cur.count)} 包）</a></div>
+    body = `<div class="dl-row"><select data-dl-date aria-label="選擇日期">${opts}</select><a class="btn primary" href="/api/admin/devices/${id}/download?date=${encodeURIComponent(cur.date)}" download data-act="dl" data-date="${esc(cur.date)}">下載這一天（${nf(cur.count)} 包）</a></div>
       <div class="tbl-wrap" style="max-height:300px;overflow:auto"><table class="tbl"><thead><tr><th>上傳完成／包</th><th class="n">大小</th><th class="n"></th></tr></thead><tbody>${rows}</tbody></table></div>`;
   }
   return `<h2>下載資料</h2><p class="muted" style="font-size:12.5px;margin:-4px 0 12px;line-height:1.6">選一天，整天的資料打包成一個 zip 下載，也可以只下載其中一包。下載的檔案在 FDE Recorder 的「分析」頁匯入就能查看。</p>${body}`;
@@ -322,7 +345,7 @@ ACT['dev-events'] = (t, v) => { ev.device = parseInt(v, 10); ev.type = 'all'; ev
    ====================================================================== */
 const al = { tab: 'open', open: null, closed: null, scope: null, rules: null, base: null };
 RESETS.push(() => Object.assign(al, { tab: 'open', open: null, closed: null, scope: null, rules: null, base: null }));
-const RULE_SHORT = { lost: '失聯', perm: '權限被關閉', silent: '有人在用電腦，某一項卻沒記到或偏少', backlog: '待上傳積壓', quit: '有人用密碼退出軟體', version: '版本落後最新版', noboot: '上班日整天沒開機' };
+const RULE_SHORT = { lost: '失聯', perm: '權限被關閉', silent: '有人在用電腦，某一項卻沒記到或偏少', backlog: '待上傳積壓', quit: '有人用密碼退出軟體', version: '版本落後最新版', noboot: '上班日整天沒開機', disk: '伺服器硬碟快滿' };
 const ITEM_NAME = { perm: '權限', input: '鍵鼠', shot: '截圖', app: '應用識別', url: '網址' };
 const encQ = encodeURIComponent;
 
@@ -354,10 +377,10 @@ function alertItem(a) {
       <span class="lt ${sev}" style="margin-top:2px">${ST[sev][0]}</span>
       <div>
         <div class="hd"><span><span class="pill ${sev} nodot" style="margin-right:8px">${sev === 'crit' ? '嚴重' : '注意'}</span><span class="ttl">${esc(a.title)}</span></span><span class="meta">${when(a.since)} 起${open ? '' : ` · ${when(a.closed_at)} 結束`}</span></div>
-        <div class="dv">${esc(a.device_label)} ${esc(a.user_name || '')} · ${esc(coShort(a.company_id))}</div>
+        <div class="dv">${a.scope === 'server' ? '伺服器（只有平台管理員看得到）' : `${esc(a.device_label)} ${esc(a.user_name || '')} · ${esc(coShort(a.company_id))}`}</div>
         ${a.body ? `<p>${esc(a.body)}</p>` : ''}
         <div class="meta">規則：${esc(rule)}${a.closed_reason ? ` · <b style="color:var(--good-ink)">${esc(a.closed_reason)}</b>` : ''}</div>
-        <div class="ops">${a.device_id != null ? `<a class="btn sm" href="#device/${a.device_id}">查看這台電腦</a>` : ''}${open ? `<button class="btn sm" data-act="alert-done" data-v="${a.id}">標為已處理</button>` : ''}</div>
+        <div class="ops">${a.device_id != null ? `<a class="btn sm" href="#device/${a.device_id}">查看這台電腦</a>` : a.scope === 'server' ? '<a class="btn sm" href="#server">查看伺服器資訊</a>' : ''}${open ? `<button class="btn sm" data-act="alert-done" data-v="${a.id}">標為已處理</button>` : ''}</div>
       </div></div>`;
 }
 function rulesHtml() {
@@ -381,8 +404,12 @@ function rulesHtml() {
       <span>${esc(r.label)}${opts}${src}</span>
       <span class="pill ${r.severity === 'crit' ? 'crit' : 'warn'} nodot">${r.severity === 'crit' ? '嚴重' : '注意'}</span></div>`;
   }).join('');
+  const diskRow = S.isPlat && al.scope === 'all' ? `<div class="rule">
+      <label class="sw"><input type="checkbox" checked disabled aria-label="伺服器硬碟快滿"><span></span></label>
+      <span>伺服器硬碟剩不到 20 GB 或 10%（取較大者） <span class="muted">（固定開啟，只有平台管理員看得到）</span></span>
+      <span class="pill crit nodot">嚴重</span></div>` : '';
   return `<h2>什麼情況要告警${S.isPlat ? '' : `（${esc(coName(S.me.user.company_id))}）`}</h2>${scopeSel}
-    <p class="muted" style="font-size:12.5px;margin:0 0 6px">${sub}</p>${rows}
+    <p class="muted" style="font-size:12.5px;margin:0 0 6px">${sub}</p>${rows}${diskRow}
     ${editable ? '' : '<p class="muted" style="font-size:12.5px;margin:10px 0 0">這一層由平台管理員設定，這裡只能看。</p>'}
     <p class="muted" style="font-size:12.5px;margin:12px 0 0;line-height:1.6">告警只顯示在這個後台：側邊欄「告警」旁的紅色數字，就是還沒處理的數量。狀況解除後會自動結束。</p>`;
 }
@@ -503,7 +530,7 @@ function diskKpi(disk) {
   }
   const used = Math.max(0, disk.total_bytes - disk.free_bytes), upl = Math.min(used, disk.uploads_bytes || 0), other = used - upl;
   const freePct = disk.total_bytes ? disk.free_bytes / disk.total_bytes : 1;
-  const cls = freePct < 0.05 ? 'crit' : freePct < 0.15 ? 'warn' : '';
+  const cls = disk.low ? 'crit' : freePct < 0.15 ? 'warn' : '';
   const pct = v => (disk.total_bytes ? v / disk.total_bytes * 100 : 0).toFixed(2);
   return `<div class="kpi" data-tip="${esc(`硬碟共 ${fmtSize(disk.total_bytes)}\n上傳的資料 ${fmtSize(upl)}\n其他檔案 ${fmtSize(other)}\n剩下 ${fmtSize(disk.free_bytes)}（${Math.round(freePct * 100)}%）`)}"><div class="l">伺服器硬碟</div><div class="v ${cls}">${gbNum(disk.free_bytes)}<small>GB 可用</small></div>
     <div class="sbar"><span style="width:${pct(upl)}%;background:var(--s-a)"></span><span style="width:${pct(other)}%;background:var(--axis)"></span></div>
@@ -652,11 +679,35 @@ function drawServer() {
     const used = Math.max(0, dk.total_bytes - dk.free_bytes), upl = Math.min(used, dk.uploads_bytes || 0), other = used - upl;
     const pct = v => (dk.total_bytes ? v / dk.total_bytes * 100 : 0).toFixed(2);
     const freePct = dk.total_bytes ? dk.free_bytes / dk.total_bytes : 1;
+    const thr = dk.alert_threshold_bytes;
+    const status = dk.low
+      ? `<p class="inline-note" style="color:var(--crit-ink)"><b>剩下的空間低於警戒線 ${fmtSize(thr)}</b>，已在「<a href="#alerts">告警</a>」發出「伺服器硬碟空間不足」${dk.alert && dk.alert.since ? `（${when(dk.alert.since)} 起）` : ''}。可以縮短下面的「上傳資料保留」天數，或加大硬碟；空間回到警戒線以上時告警會自動結束。</p>`
+      : thr != null ? `<p class="inline-note">剩下不到 ${fmtSize(thr)}（硬碟的 10% 與 20 GB 取較大者）時，會在「告警」通知平台管理員。</p>` : '';
     disk = `<div class="card"><h2>硬碟空間</h2>
-      <div class="big" style="margin-bottom:0">${gbNum(dk.free_bytes)}<small style="font-size:14px;font-weight:500;color:var(--ink-2);margin-left:4px">GB 可用</small></div>
+      <div class="big${dk.low ? ' crit' : ''}" style="margin-bottom:0${dk.low ? ';color:var(--crit-ink)' : ''}">${gbNum(dk.free_bytes)}<small style="font-size:14px;font-weight:500;color:var(--ink-2);margin-left:4px">GB 可用</small></div>
       <div class="disk-bar"><span style="width:${pct(upl)}%;background:var(--s-a)"></span><span style="width:${pct(other)}%;background:var(--axis)"></span></div>
       <div class="lg"><span class="k"><i style="background:var(--s-a)"></i>上傳的資料 ${fmtSize(upl)}</span><span class="k"><i style="background:var(--axis)"></i>系統和其他檔案 ${fmtSize(other)}</span><span class="k"><i style="background:var(--track);box-shadow:inset 0 0 0 1px var(--line-2)"></i>可用 ${fmtSize(dk.free_bytes)}（${Math.round(freePct * 100)}%）</span></div>
-      <p class="inline-note">硬碟共 ${fmtSize(dk.total_bytes)}。${freePct < 0.15 ? '<b style="color:var(--warn-ink)">剩下的空間不多了</b>，可以調低截圖畫質、或請公司縮短保留時間；' : ''}空間不夠時，電腦的上傳會被伺服器拒絕，資料會先留在電腦上，等空間足夠再補傳。</p></div>`;
+      ${status}
+      <p class="inline-note">硬碟共 ${fmtSize(dk.total_bytes)}。空間不夠時，電腦的上傳會被伺服器拒絕，資料會先留在電腦上，等空間足夠再補傳。</p></div>`;
+  }
+  const rt = s.retention;
+  let keep = '';
+  if (rt) {
+    const label = d => d === 0 ? '永久（不自動刪除）' : `${d} 天${d === rt.default_days ? '（預設）' : ''}`;
+    const opts = (rt.options || []).map(d => `<option value="${d}"${d === rt.days ? ' selected' : ''}>${esc(label(d))}</option>`).join('');
+    const last = rt.last_run;
+    const lastTxt = !last ? '還沒有執行過' : last.packages > 0
+      ? `${fullTime(last.at)}，刪除 ${nf(last.packages)} 包、${fmtSize(last.bytes)}${last.failed ? `（${nf(last.failed)} 包刪除失敗）` : ''}`
+      : `${fullTime(last.at)}，沒有過期的資料${last.failed ? `（${nf(last.failed)} 包刪除失敗）` : ''}`;
+    keep = `<div class="card"><h2>上傳資料保留</h2>
+      <p class="muted" style="font-size:12.5px;margin:-4px 0 10px;line-height:1.6">電腦上傳到伺服器的資料要保留多久，按每包資料的<b>記錄日期</b>計算，全部公司都一樣。超過的資料每天 ${esc(rt.cleanup_time || '03:00')} 自動刪除（檔案和紀錄一起刪，無法復原），事件紀錄會留下一筆：刪了幾包、多少 GB、現在最早的資料是哪一天。只有平台管理員看得到這個設定。</p>
+      <div class="dl-row"><select data-retention aria-label="上傳資料保留天數" style="width:auto">${opts}</select></div>
+      <dl class="kv wide" style="margin-top:12px">
+        <dt>保留範圍</dt><dd>${rt.keep_from ? `記錄日期 ${esc(rt.keep_from)} 以後` : '全部保留'}</dd>
+        <dt>伺服器上的資料</dt><dd>${rt.stored ? `${nf(rt.stored.packages)} 包、${fmtSize(rt.stored.bytes)}` : '—'}${rt.earliest_date ? `，最早 ${esc(rt.earliest_date)}` : ''}</dd>
+        <dt>下次清理</dt><dd>${rt.days === 0 ? '永久保留，不會自動刪除' : rt.next_run_at ? esc(fullTime(rt.next_run_at)) : '—'}</dd>
+        <dt>上次清理</dt><dd>${esc(lastTxt)}</dd>
+      </dl></div>`;
   }
   $('#page-server').innerHTML = `
     <div class="grid2">
@@ -680,5 +731,26 @@ function drawServer() {
         <p class="inline-note">瀏覽器打開後台時會說連線「不安全」，是因為憑證是伺服器自己產生的、不是外部機構簽發的。可以在網址列的憑證資訊裡，核對 SHA-256 指紋是否跟上面一樣。</p>
       </div>
     </div>
-    ${disk ? `<div style="margin-top:14px">${disk}</div>` : ''}`;
+    ${disk || keep ? `<div class="grid2" style="margin-top:14px">${disk}${keep}</div>` : ''}`;
 }
+async function saveRetention(days) {
+  try {
+    const r = await api('/server/retention', { method: 'PUT', body: { days } });
+    if (S.server) S.server.retention = r;
+    toast(days === 0 ? '已改成永久保留' : `已改成保留 ${days} 天`);
+  } catch (e) { if (!isRedirectErr(e)) toastErr(e); }
+  if (S.page === 'server') drawServer();
+}
+CHANGE.push(el => {
+  if (!el.matches('[data-retention]')) return false;
+  const rt = S.server && S.server.retention, days = Number(el.value);
+  if (!rt) return true;
+  const imp = (rt.impact || []).find(x => x.days === days);
+  drawServer();   // the select shows the saved value until the change is confirmed
+  if (days !== 0 && imp && imp.packages > 0) {
+    confirmBox('縮短上傳資料保留天數',
+      `改成 ${days} 天後，記錄日期在 ${esc(imp.keep_from)} 之前的 <b>${nf(imp.packages)} 包、${esc(fmtSize(imp.bytes))}</b> 會在下一次自動清理（${esc(fullTime(rt.next_run_at))}）時刪除，刪除後無法復原。`,
+      `改成 ${days} 天`, () => saveRetention(days));
+  } else saveRetention(days);
+  return true;
+});

@@ -153,7 +153,6 @@ pub fn fmt_hm(ts: i64, offset_min: i32) -> String {
     }
 }
 
-#[allow(dead_code)]
 pub fn fmt_date(ts: i64, offset_min: i32) -> String {
     match offset(offset_min).timestamp_opt(ts, 0).single() {
         Some(t) => format!("{:04}-{:02}-{:02}", t.year(), t.month(), t.day()),

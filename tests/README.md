@@ -41,6 +41,20 @@ tests/e2e.sh 192.168.64.5 443 m 'one-time-password' --new-password 'My-new-pass-
 * `--slow` sets company A's `silent` threshold to 5 min, keeps sending a red screenshot light for up to ~7 min and checks
   the `silent` alert opens and later closes (the default run only checks the light). Upload success events are
   written once per company per clock hour, so uploads are verified through `recent_uploads` instead.
+* Section 8 (v0.0.6) checks upload retention and the server disk alert: the retention setting (platform only, 400 on
+  bad values, `setting` event), 410 `expired` for a day past retention, the disk alert line and that company admins see
+  none of it. Running the cleanup now and faking the free disk space needs the server started with **`FDE_TEST_HOOKS=1`**
+  (test servers only). Without it those checks print one `SKIP` line and the summary says how many were skipped.
+  Local: `FDE_TEST_HOOKS=1 FDE_PUBLIC_IP=127.0.0.1 FDE_PORT=28443 FDE_DATA_DIR=/tmp/fde-data target/debug/fde-server serve`.
+  VM (method A), turn on for the test run and off again afterwards:
+  ```bash
+  sudo mkdir -p /etc/systemd/system/fde-server.service.d
+  printf '[Service]\nEnvironment=FDE_TEST_HOOKS=1\n' | sudo tee /etc/systemd/system/fde-server.service.d/test-hooks.conf
+  sudo systemctl daemon-reload && sudo systemctl restart fde-server
+  # … run tests/e2e.sh …
+  sudo rm /etc/systemd/system/fde-server.service.d/test-hooks.conf && sudo systemctl daemon-reload && sudo systemctl restart fde-server
+  ```
+  The run sets retention back to what it was and resets the fake disk numbers.
 * `--with-lost` waits ~200 s to see a silent device turn `lost`. `--rate-limit-test` sends 14 rapid bad enrolls
   to see a 429 (burns the failure budget; run it last / rarely).
 * Covered: connection code format and fingerprint vs the live certificate; enroll, heartbeat, config/commands round
@@ -49,7 +63,9 @@ tests/e2e.sh 192.168.64.5 443 m 'one-time-password' --new-password 'My-new-pass-
   regenerate, token rotation); company disable; wrong fingerprint refused; state logic (shutdown, idle, no-shots,
   perm-off alert, password_quit alert, auto-close); upload edge cases (offset 409, too_much_data, incomplete,
   package_conflict, too_large, sha 422); CSRF header, login errors; company isolation: every list endpoint and every
-  B-specific endpoint as the company-A admin, plus a check that nothing of B changed.
+  B-specific endpoint as the company-A admin, plus a check that nothing of B changed; (v0.0.6) retention cleanup
+  (expired / edge / kept dates, 永久, event, 410), disk alert open → update → 507 still refused → 標為已處理 suppression →
+  recovery → reopen → auto-close, all invisible to company admins.
 
 ## 3. VM resilience (plan item 6)
 

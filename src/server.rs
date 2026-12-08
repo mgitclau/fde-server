@@ -3,7 +3,7 @@ use crate::config::Config;
 use crate::db::{self, Db};
 use crate::tls::TlsInfo;
 use crate::util::*;
-use crate::{admin, device_api, logic, web};
+use crate::{admin, device_api, logic, storage, web};
 use axum::extract::{FromRequest, FromRequestParts, Request};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, Method, StatusCode};
@@ -26,9 +26,27 @@ pub struct AppState {
     pub busy_uploads: Mutex<HashSet<String>>,
     pub bundle_slots: tokio::sync::Semaphore,
     pub started_at: i64,
+    /// Test hooks only: fake (total, free) bytes; None in each slot = the real value.
+    pub disk_override: Mutex<Option<(Option<u64>, Option<u64>)>>,
 }
 
 pub type St = Arc<AppState>;
+
+impl AppState {
+    /// Size and free space of the disk holding data_dir (with the test override applied).
+    pub fn disk(&self) -> Option<storage::Disk> {
+        let real = device_api::disk_space(&self.cfg.data_dir);
+        let ov = *self.disk_override.lock().unwrap_or_else(|p| p.into_inner());
+        match ov {
+            Some((t, f)) => {
+                let (rt, rf) = real.unwrap_or((0, 0));
+                let total = t.unwrap_or(rt);
+                Some(storage::Disk { total, free: f.unwrap_or(rf).min(total) })
+            }
+            None => real.map(|(total, free)| storage::Disk { total, free }),
+        }
+    }
+}
 
 // ------------------------------------------------------------------ rate limiting
 
@@ -323,6 +341,9 @@ pub fn router(st: St) -> Router {
         .route("/api/admin/keys/{id}", patch(admin::key_patch))
         .route("/api/admin/keys/{id}/{action}", post(admin::key_action))
         .route("/api/admin/server", get(admin::server_info))
+        .route("/api/admin/server/retention", put(admin::retention_put))
+        .route("/api/admin/test/cleanup", post(admin::test_cleanup))
+        .route("/api/admin/test/disk", post(admin::test_disk))
         .layer(middleware::from_fn(csrf));
     Router::new()
         .merge(device)
@@ -377,9 +398,17 @@ fn tick(st: &AppState) -> rusqlite::Result<()> {
         let _ = std::fs::remove_file(device_api::partial_path(&st.cfg.data_dir, &id));
         conn.execute("DELETE FROM uploads WHERE id=?1", [&id])?;
     }
+    // server disk alert (free space < max(20 GB, 10 %))
+    storage::evaluate_disk(&conn, st.disk(), st.cfg.display_offset_min)?;
     drop(conn);
     sweep_tmp(&st.cfg.data_dir, 3600);
     st.limiter.prune();
+    // upload retention: once a day at 03:00 platform time
+    match storage::daily_cleanup(&st.db, &st.cfg.data_dir, st.cfg.display_offset_min) {
+        Ok(Some(r)) => tracing::info!("daily cleanup: deleted {} packages ({} bytes), {} failed, keep from {:?}", r.packages, r.bytes, r.failed, r.keep_from),
+        Ok(None) => {}
+        Err(e) => tracing::error!("daily cleanup failed: {e}"),
+    }
     Ok(())
 }
 
@@ -430,6 +459,7 @@ pub async fn serve(cfg: Config) -> Result<(), String> {
         busy_uploads: Mutex::new(HashSet::new()),
         bundle_slots: tokio::sync::Semaphore::new(2),
         started_at: now(),
+        disk_override: Mutex::new(None),
     });
     spawn_background(st.clone());
     let app = router(st);
@@ -441,6 +471,9 @@ pub async fn serve(cfg: Config) -> Result<(), String> {
         h2.graceful_shutdown(Some(Duration::from_secs(5)));
     });
     tracing::info!("fde-server {} listening on https://{addr} (admin: {}, fingerprint {})", env!("CARGO_PKG_VERSION"), cfg.admin_url(), tls.fp_b32);
+    if cfg.test_hooks {
+        tracing::warn!("FDE_TEST_HOOKS is on: /api/admin/test/* is enabled (test servers only)");
+    }
     let rc = axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(rustls_cfg));
     axum_server::bind_rustls(addr, rc)
         .handle(handle)

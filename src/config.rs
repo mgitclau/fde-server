@@ -25,6 +25,8 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub display_offset_min: i32,
     pub config_path: PathBuf,
+    /// Test only (env FDE_TEST_HOOKS=1): enables /api/admin/test/* (run the cleanup now, fake the free disk space).
+    pub test_hooks: bool,
 }
 
 fn env(name: &str) -> Option<String> {
@@ -64,7 +66,8 @@ impl Config {
         if port == 0 || public_port == 0 {
             return Err("port 不能是 0".into());
         }
-        Ok(Config { public_ip, port, public_port, bind, data_dir, display_offset_min, config_path })
+        let test_hooks = matches!(env("FDE_TEST_HOOKS").as_deref(), Some("1") | Some("true") | Some("yes"));
+        Ok(Config { public_ip, port, public_port, bind, data_dir, display_offset_min, config_path, test_hooks })
     }
 
     fn host(&self) -> String {

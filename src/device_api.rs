@@ -444,8 +444,8 @@ pub async fn upload_open(State(st): State<St>, DeviceAuth(dev): DeviceAuth, J(b)
     }
     // reserve the bytes every unfinished upload may still write
     let pending: i64 = conn.query_row("SELECT COALESCE(SUM(size-received),0) FROM uploads WHERE status='partial'", [], |r| r.get(0))?;
-    if let Some((_, free)) = disk_space(&st.cfg.data_dir) {
-        if (free as i64) < b.size + pending + (1 << 30) {
+    if let Some(d) = st.disk() {
+        if (d.free as i64) < b.size + pending + (1 << 30) {
             return Err(ApiError::new(StatusCode::INSUFFICIENT_STORAGE, "insufficient_storage", "伺服器硬碟空間不足"));
         }
     }

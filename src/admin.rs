@@ -1,9 +1,10 @@
 //! Admin API for the web UI (API.md §5). Every query is filtered by the caller's company.
 use crate::db::{add_event, meta_get, next_counter};
-use crate::device_api::{disk_space, package_path};
+use crate::device_api::package_path;
 use crate::logic::{self, Company, Ctx, Dev, Snap};
 use crate::server::{self, Admin, AdminAny, St, User, J};
 use crate::settings;
+use crate::storage;
 use crate::util::*;
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::SaltString;
@@ -427,19 +428,24 @@ pub struct DateQ {
     date: String,
 }
 
-fn day_packages(conn: &Connection, dev: &Dev, date: &str) -> ApiResult<Vec<(String, String, i64, i64)>> {
+/// Complete packages of one record date. Nothing left for a date past the retention period → 410 `expired`.
+fn day_packages(st: &St, conn: &Connection, dev: &Dev, date: &str) -> ApiResult<Vec<(String, String, i64, i64)>> {
     if !valid_date(date) {
         return Err(ApiError::bad("date 必須是 YYYY-MM-DD"));
     }
     let mut q = conn.prepare("SELECT id,package_id,size,completed_at FROM uploads WHERE device_id=?1 AND date=?2 AND status='complete' ORDER BY completed_at, package_id")?;
     let rows = q.query_map(params![dev.id, date], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let list: Vec<(String, String, i64, i64)> = rows.collect::<rusqlite::Result<_>>()?;
+    if list.is_empty() && storage::is_expired(conn, now(), st.cfg.display_offset_min, date)? {
+        return Err(storage::expired_error());
+    }
+    Ok(list)
 }
 
 pub async fn packages(State(st): State<St>, Admin(u): Admin, Path(id): Path<i64>, Query(q): Query<DateQ>) -> ApiResult<Json<Value>> {
     let conn = st.db.lock();
     let dev = dev_access(&conn, &u, id)?;
-    let list = day_packages(&conn, &dev, &q.date)?;
+    let list = day_packages(&st, &conn, &dev, &q.date)?;
     Ok(Json(Value::Array(
         list.into_iter()
             .map(|(uid, pid, size, at)| json!({ "upload_id": uid, "package_id": pid, "date": q.date, "bytes": size, "completed_at": at }))
@@ -484,7 +490,7 @@ pub async fn day_download(State(st): State<St>, Admin(u): Admin, Path(id): Path<
     let (files, name) = {
         let conn = st.db.lock();
         let dev = dev_access(&conn, &u, id)?;
-        let list = day_packages(&conn, &dev, &q.date)?;
+        let list = day_packages(&st, &conn, &dev, &q.date)?;
         if list.is_empty() {
             return Err(ApiError::not_found());
         }
@@ -496,8 +502,8 @@ pub async fn day_download(State(st): State<St>, Admin(u): Admin, Path(id): Path<
     };
     let _slot = st.bundle_slots.try_acquire().map_err(|_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy", "同時打包的下載太多，請稍後再試"))?;
     let total: u64 = files.iter().map(|(_, p)| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)).sum();
-    if let Some((_, free)) = disk_space(&st.cfg.data_dir) {
-        if free < total + (1 << 30) {
+    if let Some(d) = st.disk() {
+        if d.free < total + (1 << 30) {
             return Err(ApiError::new(StatusCode::INSUFFICIENT_STORAGE, "insufficient_storage", "伺服器硬碟空間不足，無法打包；請改用單包下載"));
         }
     }
@@ -540,21 +546,28 @@ pub struct AlertQ {
 pub async fn alerts(State(st): State<St>, Admin(u): Admin, Query(q): Query<AlertQ>) -> ApiResult<Json<Value>> {
     let conn = st.db.lock();
     let open = q.status.as_deref() != Some("closed");
+    // device alerts need their device; server alerts (device_id = company_id = 0) have none and only
+    // platform admins see them (a company admin's filter company_id=<own id> never matches 0)
     let sql = if open {
         "SELECT a.id,a.device_id,d.label,k.user_name,a.company_id,a.rule,a.item,a.severity,a.title,a.body,a.since,a.closed_at,a.closed_reason
-         FROM alerts a JOIN devices d ON d.id=a.device_id JOIN access_keys k ON k.id=d.key_id
-         WHERE a.open=1 AND (?1 IS NULL OR a.company_id=?1) ORDER BY CASE a.severity WHEN 'crit' THEN 0 ELSE 1 END, a.since DESC LIMIT 500"
+         FROM alerts a LEFT JOIN devices d ON d.id=a.device_id LEFT JOIN access_keys k ON k.id=d.key_id
+         WHERE a.open=1 AND (?1 IS NULL OR a.company_id=?1) AND (a.device_id=0 OR d.id IS NOT NULL)
+         ORDER BY CASE a.severity WHEN 'crit' THEN 0 ELSE 1 END, a.since DESC LIMIT 500"
     } else {
         "SELECT a.id,a.device_id,d.label,k.user_name,a.company_id,a.rule,a.item,a.severity,a.title,a.body,a.since,a.closed_at,a.closed_reason
-         FROM alerts a JOIN devices d ON d.id=a.device_id JOIN access_keys k ON k.id=d.key_id
-         WHERE a.open=0 AND a.closed_at>=?2 AND (?1 IS NULL OR a.company_id=?1) ORDER BY a.closed_at DESC LIMIT 500"
+         FROM alerts a LEFT JOIN devices d ON d.id=a.device_id LEFT JOIN access_keys k ON k.id=d.key_id
+         WHERE a.open=0 AND a.closed_at>=?2 AND (?1 IS NULL OR a.company_id=?1) AND (a.device_id=0 OR d.id IS NOT NULL)
+         ORDER BY a.closed_at DESC LIMIT 500"
     };
     let mut st2 = conn.prepare(sql)?;
     let since = now() - 30 * 86400;
     let map = |r: &rusqlite::Row| -> rusqlite::Result<Value> {
+        let server = r.get::<_, i64>(1)? == storage::SERVER_SCOPE;
+        let opt = |v: i64| if server { Value::Null } else { json!(v) };
         Ok(json!({
-            "id": r.get::<_, i64>(0)?, "device_id": r.get::<_, i64>(1)?, "device_label": r.get::<_, String>(2)?, "user_name": r.get::<_, String>(3)?,
-            "company_id": r.get::<_, i64>(4)?, "rule": r.get::<_, String>(5)?, "item": r.get::<_, Option<String>>(6)?, "severity": r.get::<_, String>(7)?,
+            "id": r.get::<_, i64>(0)?, "scope": if server { "server" } else { "device" },
+            "device_id": opt(r.get::<_, i64>(1)?), "device_label": r.get::<_, Option<String>>(2)?, "user_name": r.get::<_, Option<String>>(3)?,
+            "company_id": opt(r.get::<_, i64>(4)?), "rule": r.get::<_, String>(5)?, "item": r.get::<_, Option<String>>(6)?, "severity": r.get::<_, String>(7)?,
             "title": r.get::<_, String>(8)?, "body": r.get::<_, String>(9)?, "since": r.get::<_, i64>(10)?,
             "closed_at": r.get::<_, Option<i64>>(11)?, "closed_reason": r.get::<_, Option<String>>(12)?,
         }))
@@ -723,8 +736,7 @@ pub async fn uploads(State(st): State<St>, Admin(u): Admin, Query(q): Query<Rang
         .collect();
     let stored: i64 = conn.query_row("SELECT COALESCE(SUM(size),0) FROM uploads WHERE status='complete' AND (?1 IS NULL OR company_id=?1)", [u.scope()], |r| r.get(0))?;
     let disk = if u.is_platform() {
-        let (total, free) = disk_space(&st.cfg.data_dir).map(|(a, b)| (Some(a), Some(b))).unwrap_or((None, None));
-        json!({ "total_bytes": total, "free_bytes": free, "uploads_bytes": stored })
+        storage::disk_json(&conn, st.disk(), stored)?
     } else {
         json!({ "total_bytes": null, "free_bytes": null, "uploads_bytes": stored })
     };
@@ -1282,12 +1294,11 @@ pub async fn key_action(State(st): State<St>, Admin(u): Admin, Path((id, action)
 pub async fn server_info(State(st): State<St>, Admin(u): Admin) -> ApiResult<Json<Value>> {
     let conn = st.db.lock();
     let devices_total: i64 = conn.query_row("SELECT COUNT(*) FROM devices WHERE detached_at IS NULL AND (?1 IS NULL OR company_id=?1)", [u.scope()], |r| r.get(0))?;
-    let disk = if u.is_platform() {
+    let (disk, retention) = if u.is_platform() {
         let stored: i64 = conn.query_row("SELECT COALESCE(SUM(size),0) FROM uploads WHERE status='complete'", [], |r| r.get(0))?;
-        let (total, free) = disk_space(&st.cfg.data_dir).map(|(a, b)| (Some(a), Some(b))).unwrap_or((None, None));
-        json!({ "total_bytes": total, "free_bytes": free, "uploads_bytes": stored })
+        (storage::disk_json(&conn, st.disk(), stored)?, storage::retention_json(&conn, now(), st.cfg.display_offset_min)?)
     } else {
-        Value::Null
+        (Value::Null, Value::Null)
     };
     let _ = meta_get(&conn, "schema_version")?;
     Ok(Json(json!({
@@ -1302,5 +1313,59 @@ pub async fn server_info(State(st): State<St>, Admin(u): Admin) -> ApiResult<Jso
         "started_at": st.started_at,
         "devices_total": devices_total,
         "disk": disk,
+        "retention": retention,
+        "test_hooks": u.is_platform() && st.cfg.test_hooks,
     })))
+}
+
+#[derive(Deserialize)]
+pub struct RetentionIn {
+    days: i64,
+}
+
+/// PUT /api/admin/server/retention (platform): how many days uploaded packages are kept (0 = forever).
+pub async fn retention_put(State(st): State<St>, Admin(u): Admin, J(b): J<RetentionIn>) -> ApiResult<Json<Value>> {
+    platform_only(&u)?;
+    let conn = st.db.lock();
+    storage::set_retention(&conn, b.days, &u.actor())?;
+    Ok(Json(storage::retention_json(&conn, now(), st.cfg.display_offset_min)?))
+}
+
+// ------------------------------------------------------------------ test hooks (FDE_TEST_HOOKS=1 only)
+
+fn test_only(st: &St, u: &User) -> ApiResult<()> {
+    if !st.cfg.test_hooks {
+        return Err(ApiError::not_found());
+    }
+    platform_only(u)
+}
+
+/// POST /api/admin/test/cleanup: run the daily retention cleanup now.
+pub async fn test_cleanup(State(st): State<St>, Admin(u): Admin) -> ApiResult<Json<Value>> {
+    test_only(&st, &u)?;
+    let s2 = st.clone();
+    let r = tokio::task::spawn_blocking(move || storage::run_cleanup(&s2.db, &s2.cfg.data_dir, s2.cfg.display_offset_min)).await?.map_err(ApiError::internal)?;
+    Ok(Json(r.json()))
+}
+
+#[derive(Deserialize)]
+pub struct TestDiskIn {
+    #[serde(default)]
+    total_bytes: Option<u64>,
+    #[serde(default)]
+    free_bytes: Option<u64>,
+}
+
+/// POST /api/admin/test/disk {total_bytes?, free_bytes?}: fake the disk numbers (both null = real values again),
+/// then evaluate the disk alert at once.
+pub async fn test_disk(State(st): State<St>, Admin(u): Admin, J(b): J<TestDiskIn>) -> ApiResult<Json<Value>> {
+    test_only(&st, &u)?;
+    {
+        let mut g = st.disk_override.lock().unwrap_or_else(|p| p.into_inner());
+        *g = if b.total_bytes.is_none() && b.free_bytes.is_none() { None } else { Some((b.total_bytes, b.free_bytes)) };
+    }
+    let conn = st.db.lock();
+    storage::evaluate_disk(&conn, st.disk(), st.cfg.display_offset_min)?;
+    let stored: i64 = conn.query_row("SELECT COALESCE(SUM(size),0) FROM uploads WHERE status='complete'", [], |r| r.get(0))?;
+    Ok(Json(storage::disk_json(&conn, st.disk(), stored)?))
 }

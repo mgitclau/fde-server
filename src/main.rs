@@ -6,6 +6,7 @@ mod device_api;
 mod logic;
 mod server;
 mod settings;
+mod storage;
 mod tls;
 mod util;
 mod web;

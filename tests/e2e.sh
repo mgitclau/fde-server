@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# FDE Server end-to-end test (server-plan.md section 7, items 3, 4, 5, 7 plus bad-input checks).
+# FDE Server end-to-end test (server-plan.md section 7, items 3, 4, 5, 7 plus bad-input checks;
+# v0.0.6 adds section 8: upload retention and the server disk alert).
 #
 #   tests/e2e.sh [options] <host> <port> <platform-admin-user> <password>
 #
@@ -12,6 +13,9 @@
 #   -h | --help
 #
 # Env: FDE_SIM  path of the fde-sim binary (default: <repo>/tools/fde-sim/target/release/fde-sim)
+#
+# Section 8 (v0.0.6: upload retention + server disk alert) needs a server started with FDE_TEST_HOOKS=1 for the
+# cleanup / fake-disk checks; without it those checks print one SKIP line (the rest of section 8 still runs).
 #
 # Output: one "PASS <check>" or "FAIL <check> -- <reason>" line per check, then a summary.
 # Exit 0 if everything passed, 1 otherwise. Re-runnable: every object gets a timestamped unique name.
@@ -31,7 +35,7 @@ while [ $# -gt 0 ]; do
     --with-lost) WITH_LOST=1; shift ;;
     --slow) SLOW=1; shift ;;
     --rate-limit-test) RATE_TEST=1; shift ;;
-    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
     *) POS+=("$1"); shift ;;
   esac
 done
@@ -56,6 +60,7 @@ CJ=$TMP/companyC.jar   # company C admin (disable test)
 
 PASSN=0
 FAILN=0
+SKIPN=0
 HTTP=
 BODY=
 
@@ -64,10 +69,15 @@ BODY=
 # ---------------------------------------------------------------------------------------------
 pass() { PASSN=$((PASSN + 1)); echo "PASS $1"; }
 fail() { FAILN=$((FAILN + 1)); echo "FAIL $1 -- $2"; }
+skip() { SKIPN=$((SKIPN + 1)); echo "SKIP $1"; }
 section() { echo; echo "== $1"; }
 summary() {
   echo
-  echo "SUMMARY: $PASSN passed, $FAILN failed"
+  if [ "$SKIPN" -gt 0 ]; then
+    echo "SUMMARY: $PASSN passed, $FAILN failed, $SKIPN skipped (see the SKIP lines)"
+  else
+    echo "SUMMARY: $PASSN passed, $FAILN failed"
+  fi
   [ "$FAILN" -eq 0 ]
 }
 die() { fail "$1" "$2 (cannot continue)"; summary; exit 1; }
@@ -1002,6 +1012,179 @@ PG "/api/admin/alert-rules?scope=company:$B_ID"
 jtrue "B alert rules untouched (perm still on)" "{r['key']:r for r in d['rules']}['perm']['on']==True"
 dev_get "$DEVB"
 jtrue "B device intact (not revoked, one command pending)" "d['key']['status']=='bound' and sum(1 for c in d['commands'] if c['id']==$CMDB and c['result_at'] is None)==1"
+
+# =============================================================================================
+section "8. upload retention + server disk alert (v0.0.6)"
+# =============================================================================================
+req "$PJ" GET /api/admin/me
+OFF=$(J "d['server']['display_utc_offset_min']")
+case $OFF in ''|*[!0-9-]*) OFF=480 ;; esac
+# day_ago N -> platform-local date N days before today (YYYY-MM-DD)
+day_ago() {
+  python3 -I -c '
+import sys, time, datetime
+off = int(sys.argv[2])
+d = datetime.datetime.fromtimestamp(time.time() + off * 60, datetime.timezone.utc).date() - datetime.timedelta(days=int(sys.argv[1]))
+print(d.isoformat())
+' "$1" "$OFF"
+}
+PG /api/admin/server
+http_is "server info (platform)" 200
+jtrue "retention: options 30/90/180/365/0, default 180, cleanup at 03:00, next run within a day" "d['retention']['options']==[30,90,180,365,0] and d['retention']['default_days']==180 and d['retention']['days'] in (30,90,180,365,0) and d['retention']['cleanup_time']=='03:00' and 0 < d['retention']['next_run_at'] - d['now_hint'] <= 86400" "$(python3 -I -c 'import json,sys,time; d=json.loads(sys.argv[1]); d["now_hint"]=int(time.time()); print(json.dumps(d))' "$BODY")"
+jtrue "retention: keep_from = today - days; impact listed for every option" "(d['retention']['keep_from'] is None)==(d['retention']['days']==0) and [x['days'] for x in d['retention']['impact']]==[30,90,180,365,0] and all(('packages' in x and 'bytes' in x) for x in d['retention']['impact'])"
+RET0=$(J "d['retention']['days']")
+HOOKS=$(J "d['test_hooks']")
+jtrue "disk: alert line = max(20 GiB, 10 % of the disk), low = free below the line" "d['disk']['alert_threshold_bytes']==max(20*1024**3, d['disk']['total_bytes']//10) and d['disk']['low']==(d['disk']['free_bytes']<d['disk']['alert_threshold_bytes'])"
+DISK_LOW=$(J "d['disk']['low']")
+echo "   (disk: total $(J "d['disk']['total_bytes']") free $(J "d['disk']['free_bytes']") low=$DISK_LOW, retention $RET0 days, test hooks $HOOKS)"
+if [ "$HOOKS" = true ]; then
+  PP /api/admin/test/disk '{}'
+  http_is "test hook: reset the disk numbers to the real ones" 200
+  PG /api/admin/server
+fi
+jtrue "disk: an open server alert exists exactly when the disk is low" "(d['disk']['alert'] is not None)==d['disk']['low']"
+
+echo "-- only platform admins see / change it"
+AG /api/admin/server
+jtrue "company admin: server info has no retention, no disk, no test hooks" "d.get('retention') is None and d.get('disk') is None and d.get('test_hooks')==False"
+denied "company admin cannot change retention" "$AJ" PUT /api/admin/server/retention '{"days":30}'
+denied "company admin cannot use the test cleanup hook" "$AJ" POST /api/admin/test/cleanup
+denied "company admin cannot use the test disk hook" "$AJ" POST /api/admin/test/disk '{"free_bytes":1}'
+PPUT /api/admin/server/retention '{"days":7}'
+http_is "retention 7 days (not an option) -> 400" 400
+PPUT /api/admin/server/retention '{"days":"forever"}'
+http_is "retention with a non-number -> 400/422" 400 422
+NEWRET=90; [ "$RET0" = 90 ] && NEWRET=30
+PPUT /api/admin/server/retention "{\"days\":$NEWRET}"
+http_is "platform sets retention to $NEWRET days" 200
+KEEP=$(day_ago "$NEWRET")
+jtrue "…days $NEWRET, keep_from $KEEP" "d['days']==$NEWRET and d['keep_from']=='$KEEP'"
+PG "/api/admin/events?type=setting&limit=50"
+jtrue "a setting event records the change (platform-only, with actor)" "any(e['title']=='上傳資料保留天數' and '$NEWRET 天' in e['text'] and e['company_id'] is None and e['actor'] for e in d)"
+AG /api/admin/events?limit=500
+jtrue "company admin does not see the retention event" "not any(e['title'] in ('上傳資料保留天數','過期資料清理') for e in d)"
+
+echo "-- a day past the retention period: 410 expired instead of an error"
+D_GONE=$(day_ago $((NEWRET + 40)))
+PG "/api/admin/devices/$DEV1/packages?date=$D_GONE"
+http_is "packages of a day past retention -> 410" 410
+jtrue "…error expired, message 已超過保留期，已刪除" "d['error']=='expired' and d['message']=='已超過保留期，已刪除'"
+req "$PJ" GET "/api/admin/devices/$DEV1/download?date=$D_GONE"
+http_is "day download past retention -> 410" 410
+jtrue "…error expired, message 已超過保留期，已刪除" "d['error']=='expired' and d['message']=='已超過保留期，已刪除'"
+AG "/api/admin/devices/$DEV1/download?date=$D_GONE"
+http_is "company admin: same 410 for its own device" 410
+jtrue "…error expired" "d['error']=='expired'"
+D_EMPTY=$(day_ago 3)
+PG "/api/admin/devices/$DEV1/packages?date=$D_EMPTY"
+jtrue "a day inside retention without data -> 200 [] (not expired)" "d==[]"
+req "$PJ" GET "/api/admin/devices/$DEV1/download?date=$D_EMPTY"
+http_is "day download inside retention without data -> 404" 404
+
+if [ "$HOOKS" = true ]; then
+  echo "-- cleanup (run now through the test hook)"
+  D_OLD=$(day_ago $((NEWRET + 1))); D_EDGE=$KEEP; D_IN=$(day_ago $((NEWRET - 1)))
+  ret_up() { # ret_up TAG DATE -> RUP (upload id)
+    RUP=
+    if simx "upload a package dated $2 ($1)" 0 upload --state "$SF1" --size-mb 0.1 --chunk-mb 1 --package-id "ret-$1-$TS" --date "$2"; then
+      RUP=$(J "d['upload_id']" "$SOUT")
+    fi
+  }
+  ret_up old "$D_OLD"; RUP_OLD=$RUP
+  ret_up edge "$D_EDGE"; RUP_EDGE=$RUP
+  ret_up in "$D_IN"; RUP_IN=$RUP
+  PG "/api/admin/devices/$DEV1/packages?date=$D_OLD"
+  jtrue "a package already past retention is still accepted (device API unchanged) and listed until the cleanup" "any(x['upload_id']=='$RUP_OLD' for x in d)"
+  PP /api/admin/test/cleanup
+  http_is "run the daily cleanup now" 200
+  jtrue "…deleted >= 1 package, keep_from $D_EDGE, nothing failed" "d['packages']>=1 and d['bytes']>=104858 and d['keep_from']=='$D_EDGE' and d['failed']==0 and d['days']==$NEWRET"
+  PG "/api/admin/devices/$DEV1/packages?date=$D_OLD"
+  http_is "deleted day: packages -> 410 expired" 410
+  curl -sk --max-time 60 -b "$PJ" -o "$TMP/gone.bin" -w '%{http_code}' "$BASE/api/admin/devices/$DEV1/download?date=$D_OLD" >"$TMP/code"
+  eq "deleted day: day download -> 410" "$(cat "$TMP/code")" 410
+  jtrue "…says 已超過保留期，已刪除" "d['message']=='已超過保留期，已刪除'" "$(cat "$TMP/gone.bin")"
+  req "$PJ" GET "/api/admin/devices/$DEV1/packages/$RUP_OLD/download"
+  http_is "deleted package: single download -> 404" 404
+  PG "/api/admin/devices/$DEV1/packages?date=$D_EDGE"
+  jtrue "package dated exactly keep_from ($D_EDGE) is kept" "any(x['upload_id']=='$RUP_EDGE' for x in d)"
+  PG "/api/admin/devices/$DEV1/packages?date=$D_IN"
+  jtrue "package inside retention ($D_IN) is kept" "any(x['upload_id']=='$RUP_IN' for x in d)"
+  code=$(curl -sk --max-time 60 -b "$PJ" -o "$TMP/edge.zip" -w '%{http_code}' "$BASE/api/admin/devices/$DEV1/download?date=$D_EDGE")
+  eq "kept day still downloads (200)" "$code" 200
+  PG "/api/admin/devices/$DEV1/package-dates"
+  jtrue "package-dates: deleted day gone, kept day listed" "not any(x['date']=='$D_OLD' for x in d) and any(x['date']=='$D_EDGE' for x in d)"
+  PG "/api/admin/events?type=upload&limit=50"
+  jtrue "one 過期資料清理 event: count, size, cut-off date and earliest remaining date (platform-only)" "any(e['title']=='過期資料清理' and ' 包、' in e['text'] and (' GB' in e['text'] or ' MB' in e['text']) and '$D_EDGE' in e['text'] and '最早' in e['text'] and e['company_id'] is None and e['device_id'] is None for e in d)"
+  AG /api/admin/events?limit=500
+  jtrue "company admin does not see the cleanup event" "not any(e['title']=='過期資料清理' for e in d)"
+  PG /api/admin/server
+  jtrue "server info: last_run shows the cleanup" "d['retention']['last_run']['packages']>=1 and d['retention']['last_run']['keep_from']=='$D_EDGE'"
+  PPUT /api/admin/server/retention '{"days":0}'
+  http_is "retention 永久 (0)" 200
+  jtrue "…keep_from null" "d['days']==0 and d['keep_from'] is None"
+  ret_up ancient 2001-01-01; RUP_ANC=$RUP
+  PP /api/admin/test/cleanup
+  jtrue "永久: the cleanup deletes nothing" "d['packages']==0 and d['keep_from'] is None"
+  PG "/api/admin/devices/$DEV1/packages?date=2001-01-01"
+  jtrue "…the 2001-01-01 package is still there" "any(x['upload_id']=='$RUP_ANC' for x in d)"
+  PPUT /api/admin/server/retention "{\"days\":$NEWRET}"
+  PP /api/admin/test/cleanup
+  jtrue "back to $NEWRET days: the next cleanup deletes the 2001 package" "d['packages']>=1"
+  PG "/api/admin/devices/$DEV1/packages?date=2001-01-01"
+  http_is "…2001-01-01 is now 410 expired" 410
+
+  echo "-- disk alert (fake disk numbers through the test hook)"
+  G=1073741824
+  PP /api/admin/test/disk "{\"total_bytes\":$((1000 * G)),\"free_bytes\":$((50 * G))}"
+  http_is "fake disk: 1000 GB, 50 GB free" 200
+  jtrue "…line 100 GB (10 %), low, alert open" "d['alert_threshold_bytes']==100*1024**3 and d['low']==True and d['alert'] is not None"
+  PG "/api/admin/alerts?status=open"
+  DISK_ALERT=$(J "next((a['id'] for a in d if a['rule']=='disk'), '')")
+  jtrue "platform sees one server alert: rule disk, scope server, no device/company, crit, 硬碟" "sum(1 for a in d if a['rule']=='disk')==1 and all(a['scope']=='server' and a['device_id'] is None and a['company_id'] is None and a['severity']=='crit' and '硬碟' in a['title'] and '50 GB' in a['body'] and '100 GB' in a['body'] for a in d if a['rule']=='disk')"
+  P_OPEN=$(J 'len(d)')
+  PG /api/admin/badge
+  jtrue "platform badge counts it ($P_OPEN)" "d['open_alerts']==$P_OPEN"
+  PG /api/admin/server
+  jtrue "server info shows the open alert" "d['disk']['low']==True and d['disk']['alert']['id']==${DISK_ALERT:-0}"
+  AG "/api/admin/alerts?status=open"
+  jtrue "company admin does not see the server alert" "not any(a['rule']=='disk' or a.get('scope')=='server' for a in d)"
+  A_OPEN2=$(J 'len(d)')
+  AG /api/admin/badge
+  jtrue "company admin badge does not count it" "d['open_alerts']==$A_OPEN2"
+  denied "company admin cannot close the server alert" "$AJ" POST "/api/admin/alerts/$DISK_ALERT/close"
+  PG "/api/admin/events?type=alert&limit=50"
+  jtrue "alert event for the disk (platform-only)" "any(e['text']=='伺服器硬碟空間不足' and e['company_id'] is None and e['device_id'] is None for e in d)"
+  PP /api/admin/test/disk "{\"total_bytes\":$((1000 * G)),\"free_bytes\":$((G / 2))}"
+  jtrue "fake disk: 0.5 GB free" "d['free_bytes']==$((G / 2)) and d['low']==True"
+  TOKEN1=$(stget "$SF1" "d['token']")
+  dev POST /api/v1/uploads "$TOKEN1" '{"package_id":"nospace-'"$TS"'","date":"'"$D_IN"'","size":10,"sha256":"'"$SHA10"'"}'
+  http_is "upload with no space left -> 507 (unchanged)" 507
+  jtrue "…error insufficient_storage" "d['error']=='insufficient_storage'"
+  PG "/api/admin/alerts?status=open"
+  jtrue "still exactly one disk alert (updated, not duplicated)" "sum(1 for a in d if a['rule']=='disk')==1 and any(a['rule']=='disk' and '512 MB' in a['body'] for a in d)"
+  PP "/api/admin/alerts/$DISK_ALERT/close"
+  http_is "platform marks the disk alert handled" 200
+  PP /api/admin/test/disk "{\"total_bytes\":$((1000 * G)),\"free_bytes\":$((40 * G))}"
+  jtrue "while the disk stays low after 標為已處理, no new alert" "d['low']==True and d['alert'] is None"
+  PP /api/admin/test/disk "{\"total_bytes\":$((1000 * G)),\"free_bytes\":$((500 * G))}"
+  jtrue "space back (500 GB free): not low, no alert" "d['low']==False and d['alert'] is None"
+  PP /api/admin/test/disk "{\"total_bytes\":$((1000 * G)),\"free_bytes\":$((60 * G))}"
+  DISK_ALERT2=$(J "(d['alert'] or {}).get('id', '')")
+  jtrue "low again after recovering: a new alert opens" "d['low']==True and d['alert'] is not None and d['alert']['id']!=${DISK_ALERT:-0}"
+  PP /api/admin/test/disk "{\"total_bytes\":$((1000 * G)),\"free_bytes\":$((101 * G))}"
+  jtrue "free just above the line (101 GB): alert closes by itself" "d['low']==False and d['alert'] is None"
+  PG "/api/admin/alerts?status=closed"
+  jtrue "…closed_reason 空間已恢復" "any(a['id']==${DISK_ALERT2:-0} and '空間已恢復' in (a['closed_reason'] or '') and a['scope']=='server' for a in d)"
+  AG "/api/admin/alerts?status=closed"
+  jtrue "company admin does not see closed server alerts either" "not any(a.get('scope')=='server' or a['rule']=='disk' for a in d)"
+  PP /api/admin/test/disk '{}'
+  http_is "reset the fake disk numbers" 200
+  jtrue "…real numbers again; alert open exactly when really low" "(d['alert'] is not None)==d['low']"
+else
+  skip "retention cleanup + disk alert open/close (server not started with FDE_TEST_HOOKS=1; see tests/README.md)"
+fi
+PPUT /api/admin/server/retention "{\"days\":$RET0}"
+http_is "restore retention to $RET0 days" 200
 
 # =============================================================================================
 if [ "$SLOW" = 1 ]; then

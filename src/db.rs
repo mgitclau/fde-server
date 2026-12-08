@@ -166,6 +166,7 @@ CREATE TABLE IF NOT EXISTS uploads (
 );
 CREATE INDEX IF NOT EXISTS uploads_done ON uploads(status, completed_at);
 CREATE INDEX IF NOT EXISTS uploads_device ON uploads(device_id, date);
+CREATE INDEX IF NOT EXISTS uploads_date ON uploads(status, date);
 "#;
 
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {

@@ -349,7 +349,7 @@ const TITLES = {
   settings: ['遠端設定', '在後台改，電腦下一次心跳時自動套用'],
   events: ['事件紀錄', '開關機、失聯、權限、密碼退出、設定變更、金鑰，全部留底'],
   accounts: ['帳號與金鑰', '每家公司一個帳號；公司裡一台電腦一把金鑰'],
-  server: ['伺服器資訊', '版本、連線位址、憑證指紋和硬碟空間'],
+  server: ['伺服器資訊', '版本、連線位址、憑證指紋、硬碟空間和上傳資料保留'],
 };
 function parseHash() {
   const raw = location.hash.replace(/^#/, '') || 'overview';
