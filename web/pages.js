@@ -90,7 +90,7 @@ function drawOverview() {
       <td style="min-width:170px">${strip(d.segments, false, now)}</td>
       <td class="n">${backlogCell(d)}</td>
       <td>${verCell(d, data.latest_version)}</td></tr>`).join('');
-  $('#ovTable').innerHTML = head + `<tbody>${body || '<tr><td colspan="11" class="empty">沒有符合條件的電腦</td></tr>'}</tbody>`;
+  $('#ovTable').innerHTML = head + `<tbody>${body || `<tr><td colspan="${CHECKS.length + 6}" class="empty">沒有符合條件的電腦</td></tr>`}</tbody>`;
 }
 function onboardingHtml(cos) {
   const hasCo = cos.length > 0, plat = S.isPlat;
@@ -297,7 +297,7 @@ function drawDevice() {
         ${strip(d.segments, true, now)}<div class="axis">${axis}</div>
       </div>
       <div class="grid2">
-        <div class="card flush"><div style="padding:16px 18px 4px"><h2 style="margin-bottom:4px">五項檢查</h2><p class="muted" style="margin:0 0 8px;font-size:12.5px">電腦報「最後成功時間＋數量」，後台用這兩個數字判斷顏色。</p></div>
+        <div class="card flush"><div style="padding:16px 18px 4px"><h2 style="margin-bottom:4px">六項檢查</h2><p class="muted" style="margin:0 0 8px;font-size:12.5px">電腦報「最後成功時間＋數量」，後台用這兩個數字判斷顏色。</p></div>
           <div class="tbl-wrap"><table class="tbl" style="min-width:620px"><thead><tr><th>項目</th><th>狀態</th><th class="n">最後成功</th><th class="n">最近 1 小時</th><th>後台怎麼判斷</th></tr></thead><tbody>${chkRows}</tbody></table></div></div>
         <div class="card"><h2>權限與安裝</h2>${keyLine}${perm}</div>
       </div>
@@ -346,7 +346,7 @@ ACT['dev-events'] = (t, v) => { ev.device = parseInt(v, 10); ev.type = 'all'; ev
 const al = { tab: 'open', open: null, closed: null, scope: null, rules: null, base: null };
 RESETS.push(() => Object.assign(al, { tab: 'open', open: null, closed: null, scope: null, rules: null, base: null }));
 const RULE_SHORT = { lost: '失聯', perm: '權限被關閉', silent: '有人在用電腦，某一項卻沒記到或偏少', backlog: '待上傳積壓', quit: '有人用密碼退出軟體', version: '版本落後最新版', noboot: '上班日整天沒開機', disk: '伺服器硬碟快滿' };
-const ITEM_NAME = { perm: '權限', input: '鍵鼠', shot: '截圖', app: '應用識別', url: '網址' };
+const ITEM_NAME = { perm: '權限', input: '鍵鼠', shot: '截圖', app: '應用識別', url: '網址', file: '文件' };
 const encQ = encodeURIComponent;
 
 PAGES.alerts = async (arg, live) => {

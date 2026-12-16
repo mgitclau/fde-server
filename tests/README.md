@@ -14,7 +14,10 @@ cd tools/fde-sim && cargo test --release && cargo build --release
 bytes, base32). Mismatch: prints `指紋不符`, exit 20, and nothing is sent. Other exit codes: 11 key_bound_elsewhere,
 12 key_revoked, 13 key_not_found, 14 unauthorized (401, reason printed), 15 rate limited, 16 company_disabled,
 21 sha256_mismatch (422 on complete). Subcommands: `parse`, `enroll`, `heartbeat`, `command-result`,
-`upload`, `run` (see `fde-sim --help`). Quick manual run:
+`upload`, `run` (see `fde-sim --help`). The simulated client reports app_version 0.0.7 by default (`--app-version`).
+v0.0.7 file backup: `heartbeat --file-state <state>` adds `file_state`, `last_ok.file` and `count_1h.file_saves` /
+`file_versions` (`--file-saves N`, `--file-versions N`, defaults 5 / 3); `--file-error CODE[=N]` (repeatable) adds an
+error code to `errors_1h`. Without `--file-state` the heartbeat has no file fields, like a v0.0.6 client. Quick manual run:
 
 ```bash
 fde-sim run --code 'fde://203.0.113.10:443/k/AQ7M-9K2D-X5FM-7Q2K?fp=…' --machine my-test-pc
@@ -55,6 +58,11 @@ tests/e2e.sh 192.168.64.5 443 m 'one-time-password' --new-password 'My-new-pass-
   sudo rm /etc/systemd/system/fde-server.service.d/test-hooks.conf && sudo systemctl daemon-reload && sudo systemctl restart fde-server
   ```
   The run sets retention back to what it was and resets the fake disk numbers.
+* Section 9 (v0.0.7) checks file backup: the four settings keys (defaults in `all` and in the enroll config, every kind of
+  bad value → 400 with nothing saved, 100 / 101 items, `[]`, company-admin and device layers, keys equal to the parent
+  dropped, merged config in the heartbeat, readable `setting` event), the heartbeat file fields stored as received, and
+  every branch of the sixth light `file` (setting off, old client without `file_state`, each `file_state`, unknown state,
+  `file_*` errors, device off) with `needs_attention`, the 「文件異常」 event and no alert. It cleans up its layers.
 * `--with-lost` waits ~200 s to see a silent device turn `lost`. `--rate-limit-test` sends 14 rapid bad enrolls
   to see a 429 (burns the failure budget; run it last / rarely).
 * Covered: connection code format and fingerprint vs the live certificate; enroll, heartbeat, config/commands round
@@ -65,7 +73,8 @@ tests/e2e.sh 192.168.64.5 443 m 'one-time-password' --new-password 'My-new-pass-
   package_conflict, too_large, sha 422); CSRF header, login errors; company isolation: every list endpoint and every
   B-specific endpoint as the company-A admin, plus a check that nothing of B changed; (v0.0.6) retention cleanup
   (expired / edge / kept dates, 永久, event, 410), disk alert open → update → 507 still refused → 標為已處理 suppression →
-  recovery → reopen → auto-close, all invisible to company admins.
+  recovery → reopen → auto-close, all invisible to company admins; (v0.0.7) file backup settings keys and the `file`
+  light.
 
 ## 3. VM resilience (plan item 6)
 

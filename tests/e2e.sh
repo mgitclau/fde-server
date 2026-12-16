@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # FDE Server end-to-end test (server-plan.md section 7, items 3, 4, 5, 7 plus bad-input checks;
-# v0.0.6 adds section 8: upload retention and the server disk alert).
+# v0.0.6 adds section 8: upload retention and the server disk alert; v0.0.7 adds section 9: file backup settings
+# keys, heartbeat fields and the sixth light `file`).
 #
 #   tests/e2e.sh [options] <host> <port> <platform-admin-user> <password>
 #
@@ -418,11 +419,11 @@ fi
 
 dev_get "$DEV1"
 http_is "admin: device detail" 200
-jtrue "device: user, key bound, os, version, label" "d['user_name']=='測試用戶-$TS' and d['dept']=='會計' and d['key']['status']=='bound' and d['key']['id']==$K1_ID and d['os_family']=='windows' and d['app_version']=='0.0.6' and d['label']=='$LABEL1' and d['company_id']==$A_ID"
+jtrue "device: user, key bound, os, version, label" "d['user_name']=='測試用戶-$TS' and d['dept']=='會計' and d['key']['status']=='bound' and d['key']['id']==$K1_ID and d['os_family']=='windows' and d['app_version']=='0.0.7' and d['label']=='$LABEL1' and d['company_id']==$A_ID"
 jtrue "device: last heartbeat was shutting_down -> off / shutdown" "d['state']=='off' and d['off_reason']=='shutdown'"
 jtrue "device: today's segments end in off" "len(d['segments'])>0 and d['segments'][-1][2]=='off'"
 jtrue "device: recent_uploads has the complete 3 MB upload" "d['recent_uploads'][0]['status']=='complete' and d['recent_uploads'][0]['bytes']==3145728"
-jtrue "device: last_heartbeat_raw is the body as received" "d['last_heartbeat_raw']['state']=='shutting_down' and d['last_heartbeat_raw']['app_version']=='0.0.6'"
+jtrue "device: last_heartbeat_raw is the body as received" "d['last_heartbeat_raw']['state']=='shutting_down' and d['last_heartbeat_raw']['app_version']=='0.0.7'"
 jtrue "device: key tail shown equals enroll key_tail" "d['key']['tail']=='$(stget "$SF1" "d['key_tail']")'"
 PG /api/admin/overview
 jtrue "overview: lists the device and company A" "any(x['id']==$DEV1 for x in d['devices']) and any(c['id']==$A_ID for c in d['companies']) and isinstance(d['latest_version'], str)"
@@ -456,6 +457,7 @@ simx "heartbeat (normal profile) after the shutdown" 0 heartbeat --state "$SF1" 
 jtrue "heartbeat response: server_time, config_version, heartbeat_sec=60, no config (unchanged), commands list" "d['body']['heartbeat_sec']==60 and 'server_time' in d['body'] and 'config' not in d['body'] and d['body'].get('commands', [])==[]" "$SOUT"
 dev_get "$DEV1"
 jtrue "device is online / active with the five lights good" "d['state']=='online' and d['activity']=='active' and all(d['lights'][k]['status']=='good' for k in ('perm','input','shot','app','url'))"
+jtrue "…and the sixth light (file) idle: file backup is off by default" "d['lights']['file']['status']=='idle' and '已在設定中關閉' in d['lights']['file']['reason']"
 PP "/api/admin/devices/$DEV1/commands" '{"kind":"nonsense"}'
 http_is "command with an invalid kind -> 400" 400 422
 PP "/api/admin/devices/$DEV1/commands" '{"kind":"upload_now"}'
@@ -1185,6 +1187,118 @@ else
 fi
 PPUT /api/admin/server/retention "{\"days\":$RET0}"
 http_is "restore retention to $RET0 days" 200
+
+# =============================================================================================
+section "9. file backup (v0.0.7): settings keys, heartbeat fields, the sixth light"
+# =============================================================================================
+FT_DEF='["doc","docx","docm","dot","dotx","rtf","odt","xls","xlsx","xlsm","xlsb","csv","ods","ppt","pptx","pptm","odp"]'
+PG /api/admin/settings
+http_is "GET /settings" 200
+jtrue "settings: layers.all has the four file keys with their defaults" "d['layers']['all']['files']==False and d['layers']['all']['fileTypes']==$FT_DEF and d['layers']['all']['fileBigMB']==500 and d['layers']['all']['fileBigGap']==30"
+jtrue "settings: company A layer has no file keys yet" "not any(k.startswith('file') for k in d['layers'].get('company:$A_ID', {}))"
+
+mk_key "$A_ID" "文件測試-$TS" "設計" || die "key for the file light test" "x"
+SFF=$TMP/devfile.json
+simx "enroll a device for the file light" 0 enroll --code "$KCODE" --machine "e2e-file-$TS" --state "$SFF"
+DEVF=$(stget "$SFF" "d['device_id']")
+TOKENF=$(stget "$SFF" "d['token']")
+jtrue "enroll config carries the file keys (defaults)" "d['config']['files']==False and d['config']['fileTypes']==$FT_DEF and d['config']['fileBigMB']==500 and d['config']['fileBigGap']==30" "$(cat "$SFF")"
+# alternate active/idle so consecutive heartbeats are not held back by the 10 s per-device limit
+FK=idle
+fhb() { # fhb [fde-sim heartbeat args]
+  if [ "$FK" = active ]; then FK=idle; else FK=active; fi
+  sim heartbeat --state "$SFF" --kind "$FK" "$@"
+  [ "$SRC" = 0 ] || fail "heartbeat $*" "exit $SRC: ${SOUT:0:200} ${SERR:0:200}"
+}
+file_light_is() { # file_light_is NAME STATUS REASON_PART [EXTRA_PYTHON_CONDITION]
+  dev_get "$DEVF"
+  jtrue "$1" "d['lights']['file']['status']=='$2' and '$3' in d['lights']['file']['reason']${4:+ and ($4)}"
+}
+
+fhb
+file_light_is "file light: setting off -> idle 已在設定中關閉 (six lights in total)" idle "已在設定中關閉" "len(d['lights'])==6 and d['needs_attention']==False"
+fhb --file-state running
+file_light_is "file light: setting off -> idle even if the client says running" idle "已在設定中關閉"
+jtrue "heartbeat: file_state, last_ok.file, count_1h.file_saves / file_versions are stored as received" "d['last_heartbeat_raw']['file_state']=='running' and d['last_heartbeat_raw']['count_1h']['file_versions']==3 and d['last_heartbeat_raw']['count_1h']['file_saves']==5 and d['last_heartbeat_raw']['last_ok']['file']"
+PG /api/admin/overview
+jtrue "overview: the device summary has the file light too" "[x for x in d['devices'] if x['id']==$DEVF][0]['lights']['file']['status']=='idle'"
+
+echo "-- validation (each bad value -> 400, nothing saved)"
+for bad in '{"files":"yes"}' '{"files":1}' '{"files":null}' '{"fileTypes":"docx"}' '{"fileTypes":["DOCX"]}' '{"fileTypes":[".docx"]}' \
+  '{"fileTypes":[" docx"]}' '{"fileTypes":["docx","docx"]}' '{"fileTypes":[""]}' '{"fileTypes":["abcdefghijk"]}' '{"fileTypes":["tar.gz"]}' \
+  '{"fileTypes":[1]}' '{"fileBigMB":300}' '{"fileBigMB":"500"}' '{"fileBigMB":0}' '{"fileBigGap":15}' '{"fileBigGap":0}' '{"fileTypez":["pdf"]}'; do
+  PP /api/admin/settings/save "{\"layers\":{\"device:$DEVF\":$bad}}"
+  http_is "file settings validation rejects $bad -> 400" 400
+done
+FT101=$(python3 -I -c 'import json; print(json.dumps(["x%d" % i for i in range(101)]))')
+FT100=$(python3 -I -c 'import json; print(json.dumps(["x%d" % i for i in range(100)]))')
+PP /api/admin/settings/save "{\"layers\":{\"device:$DEVF\":{\"fileTypes\":$FT101}}}"
+http_is "fileTypes with 101 items -> 400" 400
+PP /api/admin/settings/save "{\"layers\":{\"all\":{\"fileBigGap\":45}}}"
+http_is "all layer: fileBigGap 45 -> 400" 400
+PG /api/admin/settings
+jtrue "…nothing was saved (device layer empty, all layer unchanged)" "d['layers']['device:$DEVF']=={} and d['layers']['all']['fileBigGap']==30"
+PP /api/admin/settings/save "{\"layers\":{\"device:$DEVF\":{\"fileTypes\":$FT100}}}"
+http_is "fileTypes with 100 items is accepted" 200
+PP /api/admin/settings/save "{\"layers\":{\"device:$DEVF\":{\"fileTypes\":[]}}}"
+http_is "an empty fileTypes list is accepted" 200
+jtrue "…and stored as []" "d['layers']['device:$DEVF']=={'fileTypes':[]}"
+PP /api/admin/settings/save "{\"layers\":{\"device:$DEVF\":{}}}"
+http_is "clear the device layer" 200
+
+echo "-- layering: company A admin turns file backup on, platform overrides one device"
+AP /api/admin/settings/save "{\"layers\":{\"company:$A_ID\":{\"files\":true,\"fileTypes\":[\"psd\",\"psb\",\"pdf\",\"hwp\"],\"fileBigMB\":1000,\"fileBigGap\":30}}}"
+http_is "company A admin saves the file keys for company A" 200
+jtrue "…fileBigGap equal to the parent (30) is dropped, the rest is kept" "d['layers']['company:$A_ID']=={'files':True,'fileTypes':['psd','psb','pdf','hwp'],'fileBigMB':1000}"
+AP /api/admin/settings/save "{\"layers\":{\"all\":{\"files\":true}}}"
+http_is "company A admin cannot change the platform file defaults" 403
+PP /api/admin/settings/save "{\"layers\":{\"device:$DEVF\":{\"fileBigGap\":10,\"fileBigMB\":1000,\"files\":true}}}"
+http_is "platform saves a device layer for the file test device" 200
+jtrue "…keys equal to the company layer are dropped (only fileBigGap stays)" "d['layers']['device:$DEVF']=={'fileBigGap':10}"
+fhb
+jtrue "heartbeat delivers the merged file settings (all → company → device)" "d['body']['config']['files']==True and d['body']['config']['fileTypes']==['psd','psb','pdf','hwp'] and d['body']['config']['fileBigMB']==1000 and d['body']['config']['fileBigGap']==10" "$SOUT"
+dev_get "$DEVF"
+jtrue "device detail: effective settings show the file keys" "d['settings']['files']==True and d['settings']['fileBigGap']==10 and d['settings']['fileTypes']==['psd','psb','pdf','hwp']"
+PG "/api/admin/events?type=setting"
+jtrue "setting events describe the change (文件備份 → 開啟, 備份的文件類型 → psd psb pdf hwp)" "any('文件備份 → 開啟' in e['text'] and 'psd psb pdf hwp' in e['text'] for e in d)"
+
+echo "-- the sixth light, every branch"
+file_light_is "setting on + heartbeat without file_state (old client) -> warn" warn "軟體版本太舊，不支援文件備份" "d['needs_attention']==True"
+for spec in "off:warn:設定尚未套用" "paused:idle:錄製已暫停" "waiting_consent:warn:等待員工同意文件備份" "scanning:good:正在盤點文件" \
+  "service_stopped:crit:文件備份服務沒有在執行" "service_missing:crit:文件備份服務未安裝" "no_permission:crit:缺少「完全磁碟取用權限」（Mac）" \
+  "disk_full:crit:本機空間已滿，只記錄存檔事件" "running:good:備份 3 個版本" "standby:warn:不認得的文件備份狀態「standby」"; do
+  fs=${spec%%:*}; rest=${spec#*:}; want=${rest%%:*}; text=${rest#*:}
+  need=False; case $want in warn|crit) need=True ;; esac
+  fhb --file-state "$fs"
+  file_light_is "file_state ${fs} -> ${want} 「${text}」, needs_attention ${need}" "$want" "$text" "d['needs_attention']==$need and d['lights']['file']['count']==3 and d['lights']['file']['last_ok']"
+done
+PG "/api/admin/events?type=error&device_id=$DEVF"
+jtrue "turning red (scanning → service_stopped) wrote an error event 文件異常" "any(e['title']=='文件異常' for e in d)"
+fhb --file-state running --file-versions 7 --file-saves 12 --file-error file_copy_failed=3 --file-error file_locked
+file_light_is "running with file_* errors -> warn naming each code and count" warn "「file_copy_failed」3 次" "'「file_locked」1 次' in d['lights']['file']['reason'] and d['lights']['file']['count']==7 and d['needs_attention']==True"
+fhb --file-state running --file-versions 7 --file-saves 12 --file-error file_locked=0
+file_light_is "running, no file errors -> good, count = file_versions" good "最近 1 小時存檔 12 次，備份 7 個版本" "d['lights']['file']['count']==7 and d['needs_attention']==False"
+fhb --file-state running --profile idle
+file_light_is "no keyboard/mouse activity does not change the file light" good "備份 3 個版本"
+PG "/api/admin/alerts?status=open"
+jtrue "the file light opens no alert (no rule for it)" "not any(a['device_id']==$DEVF for a in d)"
+sim heartbeat --state "$SFF" --kind shutting_down --file-state service_stopped
+file_light_is "device off -> file light idle like the others (no attention needed)" idle "已關機" "d['state']=='off' and d['needs_attention']==False and d['lights']['file']['count']==3"
+dev POST /api/v1/heartbeat "$TOKENF" '{"state":"active","file_state":5}'
+http_is "heartbeat with a non-string file_state -> 400" 400
+dev POST /api/v1/heartbeat "$TOKENF" '{"state":"active","count_1h":{"file_versions":"many"}}'
+http_is "heartbeat with a non-number count_1h.file_versions -> 400" 400
+PP /api/admin/settings/save "{\"layers\":{\"device:$DEVF\":{\"files\":false}}}"
+http_is "platform turns file backup off for this one device" 200
+FK=idle
+fhb --file-state running
+jtrue "…the heartbeat config says files false for it" "d['body']['config']['files']==False" "$SOUT"
+file_light_is "device-level off wins over the company layer -> idle 已在設定中關閉" idle "已在設定中關閉" "d['state']=='online'"
+AG "/api/admin/devices/$DEVF"
+jtrue "company A admin sees the file light of its device" "d['lights']['file']['status']=='idle'"
+PP /api/admin/settings/save "{\"layers\":{\"company:$A_ID\":{},\"device:$DEVF\":{}}}"
+http_is "clean up: clear company A and device layers" 200
+jtrue "…all file keys back to the platform defaults" "d['layers']['company:$A_ID']=={} and d['layers']['all']['files']==False"
 
 # =============================================================================================
 if [ "$SLOW" = 1 ]; then

@@ -29,10 +29,42 @@ const FIELDS = [
   { g: '記錄哪些內容', k: 'clipContent', label: '複製的文字內容', help: '「複製／貼上動作」開啟時才有效。', type: 'toggle' },
   { g: '記錄哪些內容', k: 'process', label: '各程式的 CPU、記憶體用量', type: 'toggle' },
   { g: '記錄哪些內容', k: 'excluded', label: '不記錄的應用程式', help: '切到這些程式時，只留一筆「切換」紀錄，不記內容、不截圖。', type: 'list' },
+  { g: '文件備份', k: 'files', label: '備份員工存檔的文件', help: '員工每存一次下面勾選類型的文件，就留一個版本，跟錄製資料一起上傳。員工在電腦上同意後才開始；錄製暫停時也一起暫停。', type: 'toggle' },
+  { g: '文件備份', k: 'fileTypes', label: '備份的文件類型', help: '按類別勾選，每個類別後面是它包含的副檔名。不在類別裡的副檔名填在「其他副檔名」。', type: 'filetypes' },
+  { g: '文件備份', k: 'fileBigMB', label: '大檔案門檻', help: '超過這個大小的文件算大檔案。大檔案每次存檔仍會記一筆，但不是每次都存內容（見下一項）。', type: 'select', opts: [[100, '100 MB'], [200, '200 MB'], [500, '500 MB'], [1000, '1000 MB']] },
+  { g: '文件備份', k: 'fileBigGap', label: '大檔案最多多久存一個版本', help: '同一個大檔案在這段時間內最多存一個版本，避免員工電腦和上傳空間被大檔案佔滿。', type: 'select', opts: [[10, '每 10 分鐘'], [30, '每 30 分鐘'], [60, '每 1 小時']] },
 ];
+/* 文件備份 categories: UI-only grouping; the stored value `fileTypes` is the flat extension list. */
+const FT_CATS = [
+  ['Word 文件', ['doc', 'docx', 'docm', 'dot', 'dotx', 'rtf', 'odt']],
+  ['Excel 試算表', ['xls', 'xlsx', 'xlsm', 'xlsb', 'csv', 'ods']],
+  ['PowerPoint 簡報', ['ppt', 'pptx', 'pptm', 'odp']],
+  ['一太郎', ['jtd']],
+  ['PDF', ['pdf']],
+  ['純文字', ['txt', 'md']],
+  ['Photoshop', ['psd', 'psb']],
+  ['Illustrator／向量', ['ai', 'eps', 'svg']],
+  ['InDesign', ['indd']],
+  ['CAD', ['dwg', 'dxf']],
+  ['3D／建築', ['skp', 'rvt', '3dm']],
+  ['影音剪輯專案', ['prproj', 'aep']],
+  ['圖片', ['png', 'jpg', 'jpeg', 'tif', 'tiff']],
+];
+const FT_IN_CAT = new Set(FT_CATS.flatMap(c => c[1]));
+const FT_MAX = 100, FT_RE = /^[a-z0-9]{1,10}$/;
+const ftCustom = list => list.filter(x => !FT_IN_CAT.has(x));
+/* canonical order: category extensions in category order, then the custom ones as typed */
+function ftBuild(set, custom) {
+  const out = [];
+  for (const [, exts] of FT_CATS) for (const x of exts) if (set.has(x)) out.push(x);
+  for (const x of custom) if (!FT_IN_CAT.has(x) && !out.includes(x)) out.push(x);
+  return out;
+}
+const sameSet = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every(x => b.includes(x));
 const DEFAULTS = { upInterval: 60, upWindow: 'all', bandwidth: 5, keepDays: 3, hb: 1, lostAfter: 3, shotGap: 1, shotWidth: 1600, shotQ: 60,
   screenshots: true, clicks: true, element: true, typed: true, shortcuts: true, appwin: true, url: true, wintext: true, clipboard: true, clipContent: true, process: true,
-  excluded: ['1Password', 'Bitwarden', 'LastPass', 'Dashlane', 'KeePassXC', '鑰匙圈存取', '認證管理員'] };
+  excluded: ['1Password', 'Bitwarden', 'LastPass', 'Dashlane', 'KeePassXC', '鑰匙圈存取', '認證管理員'],
+  files: false, fileTypes: FT_CATS.slice(0, 3).flatMap(c => c[1]), fileBigMB: 500, fileBigGap: 30 };
 const EXCL_MAX = 50, EXCL_LEN = 64;
 
 const optLabel = (k, v) => { if (v === undefined || v === null) return '—'; const f = FIELDS.find(x => x.k === k); const o = f && f.opts && f.opts.find(o => String(o[0]) === String(v)); return o ? o[1] : String(v); };
@@ -46,6 +78,7 @@ function fmtVal(k, v) {
   if (!f) return JSON.stringify(v);
   if (f.type === 'toggle') return v ? '開啟' : '關閉';
   if (f.type === 'list') return v.join('、');
+  if (f.type === 'filetypes') return v.length ? v.join(' ') : '（沒有勾選任何類型）';
   if (f.type === 'range') return String(v);
   return optLabel(k, v);
 }
@@ -107,7 +140,7 @@ function sourceOf(scope, key, s = st.draft) {
 function setVal(scope, key, val) {
   if (scope === 'all') { st.draft.all = st.draft.all || {}; st.draft.all[key] = val; return; }
   const p = eff(parentScope(scope)), L = layer(scope);
-  if (same(p[key], val)) delete L[key]; else L[key] = val;
+  if (same(p[key], val) || (key === 'fileTypes' && sameSet(p[key], val))) delete L[key]; else L[key] = val;
 }
 function scopeName(scope) {
   if (scope === 'all') return S.isPlat ? '全部電腦' : '平台預設';
@@ -193,10 +226,23 @@ function fieldRow(f, scope, e, before, ro) {
     const list = Array.isArray(v) ? v : [];
     ctl = `<div class="chips">${list.map((x, i) => `<span class="chip">${esc(x)}${ro ? '' : `<button data-act="chip-del" data-v="${i}" aria-label="移除 ${esc(x)}">×</button>`}</span>`).join('')}${ro ? '' : `<input class="chip-in" data-list="${f.k}" maxlength="${EXCL_LEN}" placeholder="＋ 輸入名稱按 Enter" aria-label="新增不記錄的應用程式">`}</div>`;
   }
+  if (f.type === 'filetypes') ctl = fileTypesCtl(Array.isArray(v) ? v : [], dis);
   const srcHtml = scope === 'all' ? `<span class="src">${ro ? '平台預設' : '預設值'}</span>`
     : own ? `<span class="src own">本層自訂</span><button class="linkbtn" data-act="reset-field" data-v="${f.k}">恢復繼承</button>`
     : `<span class="src">跟著「${esc(scopeName(src))}」</span>`;
-  return `<div class="frow${f.type === 'toggle' ? ' tog' : ''}${f.type === 'list' ? ' list' : ''}${changed ? ' changed' : ''}${ro ? ' ro' : ''}"><div class="fl"><b>${f.label}</b>${f.help ? `<small>${f.help}</small>` : ''}</div><div class="fc">${ctl}</div><div class="fs">${srcHtml}</div></div>`;
+  return `<div class="frow${f.type === 'toggle' ? ' tog' : ''}${f.type === 'list' || f.type === 'filetypes' ? ' list' : ''}${changed ? ' changed' : ''}${ro ? ' ro' : ''}"><div class="fl"><b>${f.label}</b>${f.help ? `<small>${f.help}</small>` : ''}</div><div class="fc">${ctl}</div><div class="fs">${srcHtml}</div></div>`;
+}
+function fileTypesCtl(list, dis) {
+  const have = new Set(list);
+  const cats = FT_CATS.map(([name, exts], i) => {
+    const n = exts.filter(x => have.has(x)).length, all = n === exts.length, part = n > 0 && !all;
+    const ex = exts.map(x => part && !have.has(x) ? `<i class="off" title="沒有勾選">${x}</i>` : x).join(' ');
+    return `<label class="ftc"><input type="checkbox" data-ftcat="${i}"${all ? ' checked' : ''}${part ? ' data-part="1"' : ''}${dis}><span><b>${esc(name)}</b><small>${ex}</small></span></label>`;
+  }).join('');
+  const custom = ftCustom(list);
+  return `<div class="ftcats">${cats}</div>
+    <label class="ftx"><span>其他副檔名</span><input type="text" class="ft-custom" data-ftcustom="1" value="${esc(custom.join(' '))}" placeholder="例如 hwp key numbers（用空格分開，不用加點）" aria-label="其他副檔名"${dis}></label>
+    <div class="ftn">${list.length ? `共 ${list.length} 種副檔名${list.length >= FT_MAX ? `（已達上限 ${FT_MAX} 種）` : ''}` : '<span style="color:var(--warn-ink);font-weight:600">沒有勾選任何類型：開啟後也不會備份任何文件。</span>'}</div>`;
 }
 function drawSettings() {
   if (!st.meta) return;
@@ -232,7 +278,7 @@ function drawSettings() {
         <div class="sbar"><span style="width:${shotPct}%;background:var(--s-a)"></span><span style="flex:1;background:var(--s-b)"></span></div>
         <div class="lg"><span class="k"><i style="background:var(--s-a)"></i>截圖 ${nf(Math.round(est.shotMB))} MB</span><span class="k"><i style="background:var(--s-b)"></i>事件資料 ${est.evMB} MB</span></div>
         <p style="margin-top:8px">${est.minutes == null ? '不限速，上傳時間取決於客戶網路。' : `以 ${e.bandwidth} Mbps 上傳，一天合計約 ${Math.max(1, Math.round(est.minutes))} 分鐘。`}</p>
-        <small>依實測粗估：1600 px、畫質 60 時每張約 170 KB，每人每天約 1,100 張；事件資料約 150 MB（未壓縮，上傳時會再壓縮）。</small>
+        <small>依實測粗估：1600 px、畫質 60 時每張約 170 KB，每人每天約 1,100 張；事件資料約 150 MB（未壓縮，上傳時會再壓縮）。${e.files ? '文件備份開啟時，另外加上員工存的文件，大小看存了什麼。' : ''}</small>
       </section>
       <section><h3>上傳時間表（${shift ? '當地時間' : tzName(S.tz)}）</h3>
         <div class="sched">${win}${tk}<span class="nowm" style="left:${nowLocal / 14.4}%" data-tip="現在 ${fmtM(nowLocal)}"></span></div>
@@ -252,6 +298,7 @@ function drawSettings() {
       ${pv}
     </div>
     <div class="savebar"${nChanges ? '' : ' hidden'}><span>有 ${nChanges} 項變更還沒儲存（左邊有黃線的那幾行）</span><span style="display:flex;gap:8px"><button class="btn ghost" data-act="discard">放棄</button><button class="btn primary" data-act="save">儲存並下發</button></span></div>`;
+  document.querySelectorAll('#page-settings input[data-part]').forEach(el => { el.indeterminate = true; });
 }
 const keepFocus = sel => { const el = sel && $(sel); if (el) el.focus(); };
 
@@ -290,6 +337,27 @@ ACT.save = async t => {
     toast(`已儲存 ${ch.length} 項變更。${devs.length ? `在線的 ${on} 台會在下一次心跳套用${devs.length - on ? `，其餘 ${devs.length - on} 台開機後套用` : ''}。` : ''}`);
   });
 };
+CHANGE.push(el => {
+  if (!el.dataset || !(el.dataset.ftcat || el.dataset.ftcustom) || !$('#page-settings').contains(el)) return false;
+  if (readOnly(st.scope)) return true;
+  const list = (eff(st.scope).fileTypes || []).slice(), set = new Set(list);
+  let custom = ftCustom(list), focus = null;
+  if (el.dataset.ftcat) {
+    const exts = FT_CATS[Number(el.dataset.ftcat)][1];
+    exts.forEach(x => el.checked ? set.add(x) : set.delete(x));
+    focus = `[data-ftcat="${el.dataset.ftcat}"]`;
+  } else {
+    const toks = el.value.split(/[\s,，、;；]+/).map(t => t.trim().toLowerCase().replace(/^\*?\./, '')).filter(Boolean);
+    const bad = toks.filter(t => !FT_RE.test(t));
+    if (bad.length) { toast(`副檔名只能是 1–10 個英文字母或數字，不含點：${bad.slice(0, 3).join('、')}`, 6000); el.value = custom.join(' '); return true; }
+    toks.filter(t => FT_IN_CAT.has(t)).forEach(t => set.add(t));
+    custom = [...new Set(toks.filter(t => !FT_IN_CAT.has(t)))];
+  }
+  const next = ftBuild(set, custom);
+  if (next.length > FT_MAX) { toast(`最多 ${FT_MAX} 種副檔名，現在是 ${next.length} 種。`, 6000); drawSettings(); return true; }
+  setVal(st.scope, 'fileTypes', next); drawSettings(); keepFocus(focus);
+  return true;
+});
 CHANGE.push(el => {
   if (!el.dataset || !el.dataset.key || !$('#page-settings').contains(el)) return false;
   if (readOnly(st.scope)) return true;

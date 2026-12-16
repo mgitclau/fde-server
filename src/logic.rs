@@ -283,6 +283,8 @@ pub struct HbIn {
     pub backlog_mb: Option<f64>,
     pub config_version: Option<i64>,
     pub events: Option<Vec<ClientEvent>>,
+    /// v0.0.7 file backup state (absent from older clients)
+    pub file_state: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -474,7 +476,8 @@ pub fn lights(snap: &Snap, dev: &Dev, st: &StateInfo, s: &Map<String, Value>, ru
         m.insert("input".into(), light("idle", h.last_ok("input"), cnt("input"), why.clone()));
         m.insert("shot".into(), light("idle", h.last_ok("screenshot"), cnt("screenshot"), why.clone()));
         m.insert("app".into(), light("idle", h.last_ok("app"), cnt("app_switch"), why.clone()));
-        m.insert("url".into(), light("idle", h.last_ok("url"), cnt("url"), why));
+        m.insert("url".into(), light("idle", h.last_ok("url"), cnt("url"), why.clone()));
+        m.insert("file".into(), light("idle", h.last_ok("file"), cnt("file_versions"), why));
         return m;
     }
     // perm
@@ -522,9 +525,6 @@ pub fn lights(snap: &Snap, dev: &Dev, st: &StateInfo, s: &Map<String, Value>, ru
             (Some(_), None) => true,
             _ => false,
         }
-    };
-    let err_text = |errs: &[(String, f64)]| -> String {
-        errs.iter().map(|(k, n)| format!("「{k}」{} 次", *n as i64)).collect::<Vec<_>>().join("、")
     };
     for (key, name, skey) in ITEMS {
         let (ok_key, count_key, prefix) = match *key {
@@ -588,7 +588,58 @@ pub fn lights(snap: &Snap, dev: &Dev, st: &StateInfo, s: &Map<String, Value>, ru
         let _ = name;
         m.insert((*key).into(), v);
     }
+    m.insert("file".into(), file_light(s, h));
     m
+}
+
+/// 「screenshot_capture_failed」23 次、…
+fn err_text(errs: &[(String, f64)]) -> String {
+    errs.iter().map(|(k, n)| format!("「{k}」{} 次", *n as i64)).collect::<Vec<_>>().join("、")
+}
+
+/// The sixth light `file` (v0.0.7 file backup) for an online device.
+fn file_light(s: &Map<String, Value>, h: &HbIn) -> Value {
+    let last = h.last_ok("file");
+    let n = h.count("file_versions");
+    let l = |status: &str, reason: String| light(status, last, n, reason);
+    if !files_on(s) {
+        return l("idle", "已在設定中關閉。".into());
+    }
+    let Some(state) = h.file_state.as_deref() else {
+        return l("warn", "軟體版本太舊，不支援文件備份。請更新到 0.0.7 以上。".into());
+    };
+    match state {
+        "off" => l("warn", "設定尚未套用：後台已開啟文件備份，這台電腦還沒開始。".into()),
+        "paused" => l("idle", "錄製已暫停，文件備份也一起暫停。".into()),
+        "waiting_consent" => l("warn", "等待員工同意文件備份。員工同意之前不會備份。".into()),
+        "scanning" => l("good", "正在盤點文件，盤點完就開始備份。".into()),
+        "service_stopped" => l("crit", "文件備份服務沒有在執行。請使用者在軟體設定頁按「重新啟動服務」。".into()),
+        "service_missing" => l("crit", "文件備份服務未安裝。請有電腦管理員權限的人在軟體設定頁按「安裝服務」。".into()),
+        "no_permission" => l("crit", "缺少「完全磁碟取用權限」（Mac）。請使用者到「系統設定 → 隱私權與安全性」開啟。".into()),
+        "disk_full" => l("crit", "本機空間已滿，只記錄存檔事件，不存文件內容。".into()),
+        "running" => {
+            let versions = n.unwrap_or(0.0) as i64;
+            let done = match h.count("file_saves") {
+                Some(saves) => format!("最近 1 小時存檔 {} 次，備份 {versions} 個版本", saves as i64),
+                None => format!("最近 1 小時備份 {versions} 個版本"),
+            };
+            let errs = h.errors("file_");
+            if errs.is_empty() {
+                l("good", format!("{done}。"))
+            } else {
+                l("warn", format!("{done}，但軟體回報{}。", err_text(&errs)))
+            }
+        }
+        other => {
+            let shown: String = other.chars().filter(|c| !c.is_control()).take(32).collect();
+            l("warn", format!("軟體回報了不認得的文件備份狀態「{shown}」。"))
+        }
+    }
+}
+
+/// Effective `files` setting (default off).
+pub fn files_on(s: &Map<String, Value>) -> bool {
+    s.get("files").and_then(|v| v.as_bool()).unwrap_or(false)
 }
 
 // ------------------------------------------------------------------ uploads stats
@@ -703,6 +754,7 @@ fn item_name(k: &str) -> &'static str {
         "app" => "應用識別",
         "url" => "網址",
         "perm" => "權限",
+        "file" => "文件",
         _ => "鍵鼠",
     }
 }
@@ -929,6 +981,129 @@ mod tests {
         assert_eq!(s.last().unwrap().2, "off");
         assert_eq!(s.len(), 3);
     }
+    fn test_snap() -> Snap {
+        let mut companies = HashMap::new();
+        companies.insert(
+            1,
+            Company { id: 1, name: "A".into(), region: "TW".into(), prefix: "TW".into(), offset: 480, active: true, contact_name: String::new(), contact_email: String::new(), created_at: 0 },
+        );
+        Snap { now: 1_800_000_000, disp_off: 480, companies, layers: HashMap::new(), rule_layers: HashMap::new(), latest_version: "0.0.7".into(), latest_by_company: HashMap::new() }
+    }
+
+    fn test_dev(snap: &Snap, payload: &Value, state: &str) -> Dev {
+        Dev {
+            id: 7, company_id: 1, key_id: 3, label: "TW-01".into(), machine_hash: "ab".into(), hostname: "H".into(), os: "Windows 11".into(),
+            os_family: "windows".into(), app_version: "0.0.7".into(), enrolled_at: 0, detached_at: None, last_hb_at: Some(snap.now - 5),
+            last_state: Some(state.into()), state_since: Some(snap.now - 5), last_payload: Some(payload.to_string()), backlog_mb: Some(0.0),
+            paused: Some(false), config_version_reported: None, perm_since: None, light_since: None, lost_logged: false, key_status: "bound".into(),
+            key_device_id: Some(7), user_name: "U".into(), dept: "D".into(), key_tail: "ABCD".into(),
+        }
+    }
+
+    /// (file light, needs_attention) for a heartbeat with `extra` merged in and the `files` setting `on`.
+    fn file_case(on: bool, extra: Value, state: &str) -> (Value, bool) {
+        let mut snap = test_snap();
+        if on {
+            snap.layers.insert("company:1".into(), (json!({"files": true}).as_object().cloned().unwrap(), 5));
+        }
+        let t = |ago: i64| chrono::DateTime::from_timestamp(snap.now - ago, 0).unwrap().to_rfc3339();
+        let mut hb = json!({
+            "state": state, "app_version": "0.0.7",
+            "last_ok": { "input": t(5), "screenshot": t(5), "app": t(5), "url": t(5), "file": t(120) },
+            "count_1h": { "input": 1284, "screenshot": 96, "app_switch": 31, "url": 58, "browser_min": 22, "file_saves": 9, "file_versions": 4 },
+            "errors_1h": {}
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            if v.is_null() {
+                hb.as_object_mut().unwrap().remove(k);
+            } else {
+                hb[k] = v.clone();
+            }
+        }
+        let dev = test_dev(&snap, &hb, state);
+        let ups = HashMap::new();
+        let hbs = HashMap::new();
+        let ctx = Ctx { snap: &snap, ups: &ups, hbs: &hbs };
+        let sum = summary(&ctx, &dev);
+        (sum["lights"]["file"].clone(), sum["needs_attention"].as_bool().unwrap())
+    }
+
+    #[test]
+    fn file_light() {
+        let st = |l: &Value| l["status"].as_str().unwrap().to_string();
+        let why = |l: &Value| l["reason"].as_str().unwrap().to_string();
+        // setting off (default) -> idle, whatever the client says
+        let (l, need) = file_case(false, json!({"file_state": "running"}), "active");
+        assert_eq!((st(&l).as_str(), need), ("idle", false));
+        assert!(why(&l).contains("已在設定中關閉"));
+        let (l, _) = file_case(false, json!({}), "active");
+        assert_eq!(st(&l), "idle");
+        // setting on, old client without file_state -> warn
+        let (l, need) = file_case(true, json!({}), "active");
+        assert_eq!((st(&l).as_str(), need), ("warn", true));
+        assert!(why(&l).contains("軟體版本太舊，不支援文件備份"));
+        let (l, _) = file_case(true, json!({"file_state": null}), "active");
+        assert_eq!(st(&l), "warn");
+        // every state
+        for (state, want, text) in [
+            ("off", "warn", "設定尚未套用"),
+            ("paused", "idle", "錄製已暫停"),
+            ("waiting_consent", "warn", "等待員工同意文件備份"),
+            ("scanning", "good", "正在盤點文件"),
+            ("service_stopped", "crit", "文件備份服務沒有在執行"),
+            ("service_missing", "crit", "文件備份服務未安裝"),
+            ("no_permission", "crit", "缺少「完全磁碟取用權限」（Mac）"),
+            ("disk_full", "crit", "本機空間已滿，只記錄存檔事件"),
+            ("running", "good", "備份 4 個版本"),
+            ("standby", "warn", "不認得的文件備份狀態「standby」"),
+        ] {
+            let (l, need) = file_case(true, json!({ "file_state": state }), "active");
+            assert_eq!(st(&l), want, "{state}: {l}");
+            assert!(why(&l).contains(text), "{state}: {l}");
+            assert_eq!(need, want == "warn" || want == "crit", "{state}: needs_attention");
+            assert_eq!(l["count"], json!(4), "{state}");
+            assert_eq!(l["last_ok"], json!(test_snap().now - 120), "{state}");
+        }
+        // running with file_* errors -> warn naming them; other prefixes don't count
+        let (l, need) = file_case(true, json!({"file_state": "running", "errors_1h": {"file_copy_failed": 3, "file_locked": 1, "screenshot_x": 0}}), "active");
+        assert_eq!((st(&l).as_str(), need), ("warn", true));
+        assert!(why(&l).contains("「file_copy_failed」3 次") && why(&l).contains("「file_locked」1 次"), "{l}");
+        let (l, _) = file_case(true, json!({"file_state": "running", "errors_1h": {"url_x": 2, "file_locked": 0}}), "active");
+        assert_eq!(st(&l), "good");
+        // running without counts -> good with 0 / null
+        let (l, _) = file_case(true, json!({"file_state": "running", "count_1h": {"input": 5, "screenshot": 5, "app_switch": 1, "url": 5, "browser_min": 22}}), "active");
+        assert_eq!(st(&l), "good");
+        assert!(l["count"].is_null());
+        assert!(why(&l).contains("備份 0 個版本"), "{l}");
+        // idle (no keyboard) does not change the file light
+        let (l, _) = file_case(true, json!({"file_state": "service_stopped"}), "idle");
+        assert_eq!(st(&l), "crit");
+        // device off -> idle, values from the last heartbeat
+        let (l, need) = file_case(true, json!({"file_state": "service_stopped"}), "shutting_down");
+        assert_eq!((st(&l).as_str(), need), ("idle", false));
+        assert_eq!(l["count"], json!(4));
+    }
+
+    #[test]
+    fn heartbeat_parses_file_fields() {
+        let h: HbIn = serde_json::from_value(json!({
+            "state": "active", "file_state": "running",
+            "last_ok": { "file": "2026-12-16T10:32:00+08:00" },
+            "count_1h": { "file_saves": 12, "file_versions": 7 },
+            "errors_1h": { "file_copy_failed": 2, "file_locked": 1 }
+        }))
+        .unwrap();
+        assert_eq!(h.file_state.as_deref(), Some("running"));
+        assert_eq!(h.last_ok("file"), parse_rfc3339("2026-12-16T02:32:00Z"));
+        assert_eq!(h.count("file_versions"), Some(7.0));
+        assert_eq!(h.errors("file_").len(), 2);
+        // old clients simply omit the fields
+        let h: HbIn = serde_json::from_value(json!({"state": "active"})).unwrap();
+        assert!(h.file_state.is_none());
+        // wrong type is a bad request (like every other field)
+        assert!(serde_json::from_value::<HbIn>(json!({"state": "active", "file_state": 5})).is_err());
+    }
+
     #[test]
     fn segs_yesterday() {
         let d0 = 1_000_000 * 86400;

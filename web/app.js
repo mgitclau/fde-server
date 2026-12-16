@@ -205,10 +205,10 @@ function renderTzNote() {
 function setBadge(n) { const b = $('#navBadge'); if (!b) return; n = Number(n) || 0; b.textContent = n > 99 ? '99+' : n; b.hidden = !n; }
 
 /* ---------- shared renderers (same look as the demo) ---------- */
-const CHECKS = [['perm', '權限'], ['input', '鍵鼠'], ['shot', '截圖'], ['app', '應用識別'], ['url', '網址']];
+const CHECKS = [['perm', '權限'], ['input', '鍵鼠'], ['shot', '截圖'], ['app', '應用識別'], ['url', '網址'], ['file', '文件']];
 const ST = { good: ['✓', '正常'], warn: ['!', '注意'], crit: ['✕', '異常'], idle: ['–', '閒置'] };
 const SEGN = { active: '使用中', idle: '閒置', off: '關機／軟體未執行', lost: '失聯' };
-const UNIT = { input: ' 次', shot: ' 張', app: ' 次切換', url: ' 筆' };
+const UNIT = { input: ' 次', shot: ' 張', app: ' 次切換', url: ' 筆', file: ' 個版本' };
 const EVT = { power: ['開關機', 'idle'], lost: ['失聯', 'crit'], perm: ['權限', 'crit'], password: ['密碼退出', 'warn'], error: ['異常', 'crit'], upload: ['上傳', 'info'], setting: ['設定', 'info'], key: ['金鑰', 'info'], alert: ['告警', 'warn'] };
 const evtPill = type => { const e = EVT[type] || [type, 'idle']; return `<span class="pill ${e[1]} nodot">${esc(e[0])}</span>`; };
 const osShort = d => d.os_family === 'macos' ? 'Mac' : d.os_family === 'windows' ? 'Win' : '—';
@@ -551,6 +551,7 @@ function boot() {
     if (e.key === 'Escape' && !$('#modal').hidden && !modalSticky) { closeModal(); return; }
     if (e.key === 'Enter' && e.target.matches && e.target.matches('tr[data-act]')) e.target.click();
     if (e.key === 'Enter' && e.target.matches && e.target.matches('.chip-in')) { e.preventDefault(); ACT['chip-add'] && ACT['chip-add'](e.target); }
+    if (e.key === 'Enter' && e.target.matches && e.target.matches('.ft-custom')) { e.preventDefault(); e.target.blur(); }
   });
   document.addEventListener('change', e => { for (const fn of CHANGE) if (fn(e.target, e) === true) return; });
   document.addEventListener('input', e => { for (const fn of INPUT) if (fn(e.target, e) === true) return; });

@@ -568,6 +568,7 @@ fn do_enroll(o: &EnrollOpts, print: bool) -> R<State> {
 // heartbeat
 // ---------------------------------------------------------------------------------------------
 
+#[derive(Default)]
 struct HbOpts {
     kind: String,
     reason: Option<String>,
@@ -576,6 +577,13 @@ struct HbOpts {
     detail: Option<String>,
     backlog_mb: Option<f64>,
     app_version: Option<String>,
+    /// v0.0.7 file backup: when set, the heartbeat carries file_state, last_ok.file and
+    /// count_1h.file_saves / file_versions (an old v0.0.6 client sends none of them)
+    file_state: Option<String>,
+    file_saves: Option<i64>,
+    file_versions: Option<i64>,
+    /// `CODE` or `CODE=N` (N defaults to 1), added to errors_1h
+    file_errors: Vec<String>,
 }
 
 fn build_heartbeat(st: &State, o: &HbOpts) -> Value {
@@ -629,6 +637,19 @@ fn build_heartbeat(st: &State, o: &HbOpts) -> Value {
         "backlog_mb": o.backlog_mb.unwrap_or(0.0),
         "config_version": st.config_version,
     });
+    if let Some(fs) = &o.file_state {
+        body["file_state"] = json!(fs);
+        body["last_ok"]["file"] = json!(t(60));
+        body["count_1h"]["file_saves"] = json!(o.file_saves.unwrap_or(5));
+        body["count_1h"]["file_versions"] = json!(o.file_versions.unwrap_or(3));
+    }
+    for e in &o.file_errors {
+        let (code, n) = match e.split_once('=') {
+            Some((c, n)) => (c.to_string(), n.trim().parse::<i64>().unwrap_or(1)),
+            None => (e.clone(), 1),
+        };
+        body["errors_1h"][code] = json!(n);
+    }
     if state == "shutting_down" {
         body["reason"] = json!(o.reason.clone().unwrap_or_else(|| "user_quit".into()));
     } else if let Some(r) = &o.reason {
@@ -930,7 +951,7 @@ fn do_run(code: &str, machine: &str, state: &Path, os_family: &str, size_mb: f64
     )?;
     // `run` prints exactly one JSON summary line on stdout; progress goes to stderr.
     log("step 2/6 heartbeat");
-    let hb = do_heartbeat(&mut st, state, &HbOpts { kind: "active".into(), reason: None, profile: "normal".into(), events: vec!["app_start".into()], detail: None, backlog_mb: Some(0.0), app_version: None })?;
+    let hb = do_heartbeat(&mut st, state, &HbOpts { kind: "active".into(), reason: None, profile: "normal".into(), events: vec!["app_start".into()], detail: None, backlog_mb: Some(0.0), app_version: None, ..Default::default() })?;
     let mut handled = Vec::new();
     log("step 3/6 commands");
     if let Some(cmds) = hb["commands"].as_array() {
@@ -948,9 +969,9 @@ fn do_run(code: &str, machine: &str, state: &Path, os_family: &str, size_mb: f64
         &UploadOpts { size_mb, package_id: None, date: None, chunk_mb, interrupt_after_mb: interrupt_mb, corrupt: false, out },
     )?;
     log("step 5/6 heartbeat after upload");
-    do_heartbeat(&mut st, state, &HbOpts { kind: "active".into(), reason: None, profile: "normal".into(), events: vec![], detail: None, backlog_mb: Some(0.0), app_version: None })?;
+    do_heartbeat(&mut st, state, &HbOpts { kind: "active".into(), reason: None, profile: "normal".into(), events: vec![], detail: None, backlog_mb: Some(0.0), app_version: None, ..Default::default() })?;
     log("step 6/6 heartbeat shutting_down");
-    do_heartbeat(&mut st, state, &HbOpts { kind: "shutting_down".into(), reason: Some("user_quit".into()), profile: "normal".into(), events: vec![], detail: None, backlog_mb: Some(0.0), app_version: None })?;
+    do_heartbeat(&mut st, state, &HbOpts { kind: "shutting_down".into(), reason: Some("user_quit".into()), profile: "normal".into(), events: vec![], detail: None, backlog_mb: Some(0.0), app_version: None, ..Default::default() })?;
     Ok(json!({
         "ok": true,
         "state_file": state.display().to_string(),
@@ -998,7 +1019,7 @@ enum Cmd {
         os_family: String,
         #[arg(long)]
         os: Option<String>,
-        #[arg(long, default_value = "0.0.6")]
+        #[arg(long, default_value = "0.0.7")]
         app_version: String,
     },
     /// POST /api/v1/heartbeat
@@ -1022,6 +1043,20 @@ enum Cmd {
         backlog_mb: Option<f64>,
         #[arg(long)]
         app_version: Option<String>,
+        /// v0.0.7: send file_state (off|waiting_consent|scanning|running|paused|service_stopped|service_missing|
+        /// no_permission|disk_full, or anything else to test unknown values) plus last_ok.file and the file counts.
+        /// Without it the heartbeat looks like a v0.0.6 client (no file fields).
+        #[arg(long)]
+        file_state: Option<String>,
+        /// count_1h.file_saves (default 5; only with --file-state)
+        #[arg(long)]
+        file_saves: Option<i64>,
+        /// count_1h.file_versions (default 3; only with --file-state)
+        #[arg(long)]
+        file_versions: Option<i64>,
+        /// error code to add to errors_1h, `CODE` or `CODE=N` (repeatable), e.g. file_copy_failed=3
+        #[arg(long = "file-error")]
+        file_errors: Vec<String>,
     },
     /// POST /api/v1/commands/{id}/result
     CommandResult {
@@ -1073,7 +1108,7 @@ enum Cmd {
         interrupt_after_mb: f64,
         #[arg(long)]
         out: Option<PathBuf>,
-        #[arg(long, default_value = "0.0.6")]
+        #[arg(long, default_value = "0.0.7")]
         app_version: String,
     },
 }
@@ -1087,9 +1122,13 @@ fn run_cli(cli: Cli) -> R<()> {
         Cmd::Enroll { code, machine, state, hostname, os_family, os, app_version } => {
             do_enroll(&EnrollOpts { code, machine, hostname, os_family, os, app_version, state }, true)?;
         }
-        Cmd::Heartbeat { state, kind, reason, profile, events, detail, backlog_mb, app_version } => {
+        Cmd::Heartbeat { state, kind, reason, profile, events, detail, backlog_mb, app_version, file_state, file_saves, file_versions, file_errors } => {
             let mut st = State::load(&state)?;
-            let resp = do_heartbeat(&mut st, &state, &HbOpts { kind, reason, profile, events, detail, backlog_mb, app_version })?;
+            let resp = do_heartbeat(
+                &mut st,
+                &state,
+                &HbOpts { kind, reason, profile, events, detail, backlog_mb, app_version, file_state, file_saves, file_versions, file_errors },
+            )?;
             print_json(&result_json(200, &resp));
         }
         Cmd::CommandResult { state, id, ok, message } => {
@@ -1238,7 +1277,7 @@ mod tests {
     #[test]
     fn heartbeat_profiles() {
         let st = State { os_family: "macos".into(), app_version: "0.0.6".into(), hostname: "H".into(), utc_offset_min: 480, ..Default::default() };
-        let mk = |profile: &str, kind: &str| HbOpts { kind: kind.into(), reason: None, profile: profile.into(), events: vec![], detail: None, backlog_mb: None, app_version: None };
+        let mk = |profile: &str, kind: &str| HbOpts { kind: kind.into(), profile: profile.into(), ..Default::default() };
         let b = build_heartbeat(&st, &mk("normal", ""));
         assert_eq!(b["state"], "active");
         assert_eq!(b["permissions"]["screen_recording"], true);
@@ -1254,5 +1293,16 @@ mod tests {
         assert!(build_heartbeat(&win, &mk("normal", ""))["permissions"].is_null());
         // sent_at is RFC 3339 with the +08:00 offset
         assert!(b["sent_at"].as_str().unwrap().ends_with("+08:00"));
+        // v0.0.7 file fields only when asked for
+        let plain = build_heartbeat(&win, &mk("normal", ""));
+        assert!(plain.get("file_state").is_none() && plain["last_ok"].get("file").is_none() && plain["count_1h"].get("file_versions").is_none());
+        let f = HbOpts { profile: "normal".into(), file_state: Some("running".into()), file_versions: Some(7), file_errors: vec!["file_copy_failed=3".into(), "file_locked".into()], ..Default::default() };
+        let b = build_heartbeat(&win, &f);
+        assert_eq!(b["file_state"], "running");
+        assert!(b["last_ok"]["file"].is_string());
+        assert_eq!(b["count_1h"]["file_versions"], 7);
+        assert_eq!(b["count_1h"]["file_saves"], 5);
+        assert_eq!(b["errors_1h"]["file_copy_failed"], 3);
+        assert_eq!(b["errors_1h"]["file_locked"], 1);
     }
 }

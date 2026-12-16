@@ -1,12 +1,17 @@
-# FDE Server — Interface Contract (v0.0.6)
+# FDE Server — Interface Contract (v0.0.7)
 
 This file is the single source of truth shared by the server core, the admin web UI,
-the deployment scripts, the simulated client and the real client (FDE Recorder v0.0.6).
+the deployment scripts, the simulated client and the real client (FDE Recorder v0.0.7).
 If something here is ambiguous, ask; don't guess differently in two places.
 
 Version history: v0.0.1 first release. **v0.0.6** (server and client share version numbers from now on; the server
 skipped 0.0.2–0.0.5): the device API (§3) is unchanged. New: upload retention (§4.7), the server disk alert (§4.8),
 `410 expired` for days past retention (§5.2), server alerts in §5.3, the retention setting (§5.8) and test hooks (§5.10).
+**v0.0.7** (file backup): four new remote settings keys `files`, `fileTypes`, `fileBigMB`, `fileBigGap` (§4.5); new optional
+heartbeat fields `file_state`, `last_ok.file`, `count_1h.file_saves` / `file_versions` and `file_*` error codes (§3.2); a sixth
+light `file` (§4.3, §5.2); packages may contain file versions (§3.4, informative — the server does not read packages).
+Everything is backward compatible: v0.0.6 clients keep working unchanged (they ignore the new config keys, and the `file`
+light only asks for an update when a company turns file backup on).
 
 - One binary `fde-server` (Rust, axum + tokio, SQLite via rusqlite, rustls, rcgen, argon2).
 - The admin web UI is static files in `web/`, embedded into the binary (rust-embed) and served at `/`.
@@ -73,7 +78,7 @@ fde-server admin create --username U [--display-name N] [--password P] [--json]
                                              change it at first login. Fails (exit 3) if U exists.
 fde-server admin reset-password --username U [--json]   new one-time password (must change at login)
 fde-server admin list [--json]               list admin accounts
-fde-server --version                          prints "fde-server 0.0.6"
+fde-server --version                          prints "fde-server 0.0.7"
 ```
 `info --json` → `{"version","public_ip","port","public_port","admin_url","fingerprint_b32","fingerprint_hex","data_dir","config_path"}`
 `admin create --json` / `reset-password --json` → `{"username","password"}` (`password` null if given on the command line)
@@ -118,7 +123,7 @@ Request:
 { "key": "AQ7M-9K2D-X5FM-7Q2K",
   "machine_id_hash": "hex sha256 of the OS machine id (64 hex chars)",
   "hostname": "ACC-PC01", "os": "Windows 11 Pro 26H2", "os_family": "windows|macos",
-  "app_version": "0.0.6" }
+  "app_version": "0.0.7" }
 ```
 Rules:
 - key not found → 404 `key_not_found`; key revoked → 403 `key_revoked`; company disabled → 403 `company_disabled`.
@@ -149,12 +154,13 @@ Request (all fields except `state` optional; send what you have):
 { "sent_at": "2026-12-07T15:41:48+08:00",
   "state": "active|idle|shutting_down",
   "reason": "system_shutdown|user_quit|password_quit",      // only with shutting_down
-  "app_version": "0.0.6", "os": "Windows 11 Pro 26H2", "hostname": "ACC-PC01",
+  "app_version": "0.0.7", "os": "Windows 11 Pro 26H2", "hostname": "ACC-PC01",
   "permissions": { "accessibility": true, "input_monitoring": true, "screen_recording": false },  // macOS; omit/null on Windows
   "autostart": true, "password_set": true, "paused": false,
-  "last_ok":  { "input": "<rfc3339|null>", "screenshot": "…", "app": "…", "url": "…" },
-  "count_1h": { "input": 1284, "screenshot": 96, "app_switch": 31, "url": 58, "browser_min": 22 },
-  "errors_1h": { "screenshot_capture_failed": 23 },
+  "last_ok":  { "input": "<rfc3339|null>", "screenshot": "…", "app": "…", "url": "…", "file": "…" },
+  "count_1h": { "input": 1284, "screenshot": 96, "app_switch": 31, "url": 58, "browser_min": 22, "file_saves": 12, "file_versions": 7 },
+  "errors_1h": { "screenshot_capture_failed": 23, "file_locked": 2 },
+  "file_state": "off|waiting_consent|scanning|running|paused|service_stopped|service_missing|no_permission|disk_full",   // v0.0.7
   "backlog_mb": 42.5,
   "config_version": 12,
   "events": [ { "at": "…", "type": "app_start|password_quit|perm_changed|pause|resume|error|upload_failed", "detail": "text" } ] }
@@ -165,8 +171,23 @@ Semantics for the client:
 - `last_ok.X` = last time capture X **succeeded**. `app` should be refreshed whenever reading the focused app/window
   succeeds (also without a switch); `url` whenever reading a browser URL succeeds.
 - `count_1h.X` = successes in the last 60 minutes. `browser_min` = minutes in the last hour a browser was focused.
-- `errors_1h`: counts per error code in the last hour; prefixes map to items: `input_*`, `screenshot_*`, `app_*`, `url_*`.
+- `errors_1h`: counts per error code in the last hour; prefixes map to items: `input_*`, `screenshot_*`, `app_*`, `url_*`,
+  `file_*` (v0.0.7, e.g. `file_copy_failed`, `file_locked`).
 - `events`: things that happened since the previous heartbeat (server de-duplicates by `(type, at)`).
+- v0.0.7 file backup (all optional; a client without file backup omits them, and the server treats "no `file_state`" as
+  an old client):
+  - `file_state` (string): `off` = file backup is off on this computer; `waiting_consent` = turned on, waiting for the
+    employee to accept the updated notice; `scanning` = first inventory of existing files; `running` = backing up;
+    `paused` = recording is paused, so file backup is too; `service_stopped` = the Windows file backup service is installed
+    but not running; `service_missing` = the service is not installed; `no_permission` = macOS Full Disk Access is
+    missing; `disk_full` = the local space limit for file versions is reached, only save events are recorded.
+    Send the state the computer is really in (also `off` while the remote setting is on but not applied yet).
+    Any other string is accepted and shown as an unknown state (yellow light); a non-string → 400 like other bad fields.
+  - `last_ok.file` = last time a file version was stored successfully.
+  - `count_1h.file_saves` = save events recorded in the last 60 minutes (valid, doubtful and download events together);
+    `count_1h.file_versions` = file versions (contents) stored in the last 60 minutes.
+- The server keeps the whole body as received (`last_heartbeat_raw`, §5.2) and computes the lights from it; unknown fields
+  and unknown keys inside `last_ok` / `count_1h` / `errors_1h` are kept and ignored.
 
 Response 200:
 ```json
@@ -211,6 +232,12 @@ A package is one zip file produced by the client. `package_id` is client-chosen,
 - sha256 mismatch → 422 `sha256_mismatch`; the server discards the partial data (received → 0); client restarts.
 - OK → file moved to its final path, 200 `{ "ok": true }`. **Only after this the client deletes its local copy.**
 
+Package contents (informative, v0.0.7). The server never opens or parses a package; it only stores the bytes and checks
+size + sha256. A v0.0.7 client's package may additionally contain file versions as `files/<sha256>` entries and the
+tables `file_saves` / `file_versions` in its `recorder.db`. This changes nothing on the server: same endpoints, same
+checks, a package is still ≤ 4 GiB (the client splits file versions over several packages if needed), and the space is
+governed by the existing upload retention (§4.7) and disk alert (§4.8).
+
 ---------------------------------------------------------------------------------------------------
 
 ## 4. Server-side logic
@@ -234,7 +261,7 @@ Between consecutive heartbeats a→b: if b−a ≤ G → segment (a,b] gets b.st
 is within G and not shutting_down (then continue its state). After the last heartbeat: same rule against now.
 Adjacent equal segments are merged. Output `[[start_unix, end_unix, "active|idle|off|lost"], …]`.
 
-### 4.3 The five lights (`perm`, `input`, `shot`, `app`, `url`)
+### 4.3 The six lights (`perm`, `input`, `shot`, `app`, `url`, `file`)
 Each light: `{ "status": "good|warn|crit|idle", "last_ok": unix|null, "count": number|null, "reason": "繁中一句話" }`.
 - Device not online → all `idle` (UI label 「無資料」), values from the last heartbeat.
 - `perm`: `permissions` null → `good` 「Windows 不需要另外授權」; all true → `good`; any false → `crit` (name which).
@@ -249,6 +276,19 @@ Each light: `{ "status": "good|warn|crit|idle", "last_ok": unix|null, "count": n
   - `url`: browser_min < 5 and url count 0 → `idle` 「這段時間沒有使用瀏覽器」; count 0 → `crit`;
     browser_min ≥ silent and stale → `crit`; any `url_*` error, or browser_min ≥ 10 and url < browser_min / 5 → `warn`; else `good`.
   Setting keys: shot↔`screenshots`, app↔`appwin`, url↔`url`.
+- `file` (v0.0.7, UI 「文件」; `last_ok` = last_ok.file, `count` = count_1h.file_versions, for every status):
+  - effective setting `files` false → `idle` 「已在設定中關閉」 (whatever the client reports).
+  - `files` true and the heartbeat has no `file_state` (client older than 0.0.7) → `warn` 「軟體版本太舊，不支援文件備份」.
+  - by `file_state`: `off` → `warn` 「設定尚未套用」; `paused` → `idle` 「錄製已暫停」; `waiting_consent` → `warn`
+    「等待員工同意文件備份」; `scanning` → `good` 「正在盤點文件」; `service_stopped` → `crit` 「文件備份服務沒有在執行」;
+    `service_missing` → `crit` 「文件備份服務未安裝」; `no_permission` → `crit` 「缺少「完全磁碟取用權限」（Mac）」;
+    `disk_full` → `crit` 「本機空間已滿，只記錄存檔事件」; any other value → `warn` (names the unknown state).
+  - `running`: any `file_*` error in errors_1h → `warn` (names each code and count); else `good`
+    「最近 1 小時存檔 M 次，備份 N 個版本」 (N = count_1h.file_versions, M = count_1h.file_saves when sent).
+  - The reasons above are the start of the text; the server may add a hint for the admin (e.g. which button to press).
+  - Keyboard/mouse activity does not matter for this light (people save files at any time).
+  - Like the other lights (except `perm`), turning `crit` while online writes an `error` event 「文件異常」. There is no
+    alert rule for it (the 7 rules of §4.4 are unchanged); it counts in `needs_attention`.
 - `needs_attention` = lost, or any light crit/warn, or app_version < latest_version, or backlog_mb > backlog threshold.
 
 `latest_version` = highest `app_version` seen across all devices (semver compare).
@@ -294,6 +334,22 @@ Settings keys (validation is strict; unknown keys → 400):
 | `shotQ` | int | 20–95 step 5 | 60 |
 | `screenshots` `clicks` `element` `typed` `shortcuts` `appwin` `url` `wintext` `clipboard` `clipContent` `process` | bool | | true |
 | `excluded` | string[] | ≤ 50 items, each 1–64 chars | `["1Password","Bitwarden","LastPass","Dashlane","KeePassXC","鑰匙圈存取","認證管理員"]` |
+| `files` (v0.0.7) | bool | | false |
+| `fileTypes` (v0.0.7) | string[] | ≤ 100 items, each 1–10 chars `[a-z0-9]` (lowercase, no dot), no duplicates; `[]` allowed | `["doc","docx","docm","dot","dotx","rtf","odt","xls","xlsx","xlsm","xlsb","csv","ods","ppt","pptx","pptm","odp"]` |
+| `fileBigMB` (v0.0.7) | int MB | 100, 200, 500, 1000 | 500 |
+| `fileBigGap` (v0.0.7) | int minutes | 10, 30, 60 | 30 |
+
+File backup keys (v0.0.7): `files` = back up the files employees save (the client still asks the employee to accept the
+updated notice first); `fileTypes` = extensions to back up, compared case-insensitively by the client (`report.XLSX`
+matches `xlsx`); a file bigger than `fileBigMB` gets a save event every time but at most one stored version per
+`fileBigGap` minutes. Values that break a rule (uppercase, a dot, duplicates, other numbers) → 400, nothing is saved.
+The admin UI groups extensions into categories (Word 文件, Excel 試算表, …); that grouping is UI-only — the stored and
+delivered value is the flat list (UI order: category order, then custom extensions). The server compares lists in order
+when it strips keys equal to the parent; the UI also drops a `fileTypes` that has the same extensions as the parent.
+
+Upgrading from v0.0.6: stored layers are kept as they are; the `all` layer gains the four keys from the defaults (a
+missing key always means the default). `config_version` is not bumped by the upgrade, so a client must treat a key
+missing from its stored config as the default above; the first save that changes any layer sends the full config again.
 
 Upload ticks (client & server "next upload"): minutes-of-day `m = 0, upInterval, 2·upInterval, …` that fall inside the
 window; `upInterval = 1440` → a single tick at 18:00 (1080) if inside the window, else the window's first minute.
@@ -360,7 +416,7 @@ Conventions
 ### 5.2 Overview & devices
 `GET /api/admin/overview` → 
 ```json
-{ "now": 1765093320, "display_utc_offset_min": 480, "latest_version": "0.0.6",
+{ "now": 1765093320, "display_utc_offset_min": 480, "latest_version": "0.0.7",
   "thresholds": { "backlog_mb": 500 },            // effective platform backlog threshold (per company in devices[].backlog_threshold_mb)
   "companies": [ { "id": 1, "name": "A 公司", "short": "A 公司（台灣）", "region": "TW", "utc_offset_min": 480 } ],
   "devices": [ DeviceSummary, … ] }
@@ -368,14 +424,14 @@ Conventions
 `DeviceSummary`:
 ```json
 { "id": 7, "label": "TW-01", "company_id": 1, "user_name": "陳怡君", "dept": "會計",
-  "os": "Windows 11 Pro", "os_family": "windows|macos", "hostname": "ACC-PC01", "app_version": "0.0.6",
+  "os": "Windows 11 Pro", "os_family": "windows|macos", "hostname": "ACC-PC01", "app_version": "0.0.7",
   "state": "online|off|lost", "activity": "active|idle|null", "off_reason": "shutdown|never|key_revoked|unbound|company_disabled|null",
   "state_since": unix|null,          // when current state/activity began (閒置 25 分鐘 / 10:48 後沒有心跳)
   "last_heartbeat_at": unix|null, "paused": false,
   "backlog_mb": 42.5|null, "backlog_threshold_mb": 500,
   "today_bytes": 195035136, "avg7_bytes": 252706816,      // avg over the last 7 days excluding today, days with uploads only
   "last_upload_at": unix|null, "next_upload_at": unix|null,  // next only when online
-  "lights": { "perm": Light, "input": Light, "shot": Light, "app": Light, "url": Light },
+  "lights": { "perm": Light, "input": Light, "shot": Light, "app": Light, "url": Light, "file": Light },   // `file` v0.0.7
   "segments": [[start, end, "active"], …],
   "needs_attention": true }
 ```

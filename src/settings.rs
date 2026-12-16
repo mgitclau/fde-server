@@ -7,6 +7,8 @@ pub enum Kind {
     Range(i64, i64, i64),
     Toggle,
     List,
+    /// file extensions (v0.0.7 `fileTypes`): ≤ 100 items, each 1–10 chars [a-z0-9], no duplicates
+    ExtList,
 }
 
 pub struct Field {
@@ -37,7 +39,17 @@ pub const FIELDS: &[Field] = &[
     Field { key: "clipContent", label: "複製的文字內容", kind: Kind::Toggle },
     Field { key: "process", label: "各程式的 CPU、記憶體用量", kind: Kind::Toggle },
     Field { key: "excluded", label: "不記錄的應用程式", kind: Kind::List },
+    // v0.0.7 file backup
+    Field { key: "files", label: "文件備份", kind: Kind::Toggle },
+    Field { key: "fileTypes", label: "備份的文件類型", kind: Kind::ExtList },
+    Field { key: "fileBigMB", label: "大檔案門檻", kind: Kind::Choice(&[(100.0, "100 MB"), (200.0, "200 MB"), (500.0, "500 MB"), (1000.0, "1000 MB")]) },
+    Field { key: "fileBigGap", label: "大檔案最多多久存一個版本", kind: Kind::Choice(&[(10.0, "每 10 分鐘"), (30.0, "每 30 分鐘"), (60.0, "每 1 小時")]) },
 ];
+
+/// Default `fileTypes`: the Word, Excel and PowerPoint categories of the admin UI.
+pub const DEFAULT_FILE_TYPES: &[&str] =
+    &["doc", "docx", "docm", "dot", "dotx", "rtf", "odt", "xls", "xlsx", "xlsm", "xlsb", "csv", "ods", "ppt", "pptx", "pptm", "odp"];
+pub const FILE_TYPES_MAX: usize = 100;
 
 pub fn defaults() -> Map<String, Value> {
     let v = json!({
@@ -45,7 +57,8 @@ pub fn defaults() -> Map<String, Value> {
         "shotGap": 1, "shotWidth": 1600, "shotQ": 60,
         "screenshots": true, "clicks": true, "element": true, "typed": true, "shortcuts": true, "appwin": true,
         "url": true, "wintext": true, "clipboard": true, "clipContent": true, "process": true,
-        "excluded": ["1Password", "Bitwarden", "LastPass", "Dashlane", "KeePassXC", "鑰匙圈存取", "認證管理員"]
+        "excluded": ["1Password", "Bitwarden", "LastPass", "Dashlane", "KeePassXC", "鑰匙圈存取", "認證管理員"],
+        "files": false, "fileTypes": DEFAULT_FILE_TYPES, "fileBigMB": 500, "fileBigGap": 30
     });
     v.as_object().cloned().unwrap_or_default()
 }
@@ -95,6 +108,25 @@ fn check(f: &Field, v: &Value) -> Result<Value, String> {
                 if !out.iter().any(|x| x.as_str() == Some(s)) {
                     out.push(json!(s));
                 }
+            }
+            Ok(Value::Array(out))
+        }
+        Kind::ExtList => {
+            let arr = v.as_array().ok_or_else(bad)?;
+            if arr.len() > FILE_TYPES_MAX {
+                return Err(format!("「{}」最多 {FILE_TYPES_MAX} 種", f.label));
+            }
+            let mut out: Vec<Value> = Vec::new();
+            for it in arr {
+                let s = it.as_str().ok_or_else(bad)?;
+                if s.is_empty() || s.len() > 10 || !s.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()) {
+                    let shown: String = s.chars().take(20).collect();
+                    return Err(format!("「{}」的副檔名只能是 1–10 個小寫英文字母或數字，不含點：{shown}", f.label));
+                }
+                if out.iter().any(|x| x.as_str() == Some(s)) {
+                    return Err(format!("「{}」有重複的副檔名：{s}", f.label));
+                }
+                out.push(json!(s));
             }
             Ok(Value::Array(out))
         }
@@ -149,6 +181,14 @@ pub fn value_text(key: &str, v: Option<&Value>) -> String {
         Kind::Range(..) => v.to_string(),
         Kind::Toggle => if v.as_bool() == Some(true) { "開啟".into() } else { "關閉".into() },
         Kind::List => v.as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join("、")).unwrap_or_default(),
+        Kind::ExtList => {
+            let a: Vec<&str> = v.as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+            match a.len() {
+                0 => "（沒有勾選任何類型）".into(),
+                1..=12 => a.join(" "),
+                n => format!("{} …共 {n} 種", a[..12].join(" ")),
+            }
+        }
     }
 }
 
@@ -283,6 +323,77 @@ mod tests {
         let d = defaults();
         assert!(validate_layer(&Value::Object(d.clone())).is_ok());
         assert_eq!(d.len(), FIELDS.len());
+    }
+    #[test]
+    fn file_backup_keys() {
+        let d = defaults();
+        assert_eq!(d["files"], json!(false));
+        assert_eq!(d["fileBigMB"], json!(500));
+        assert_eq!(d["fileBigGap"], json!(30));
+        assert_eq!(d["fileTypes"].as_array().unwrap().len(), 17);
+        assert_eq!(d["fileTypes"][0], json!("doc"));
+        assert_eq!(d["fileTypes"][16], json!("odp"));
+        // valid
+        for ok in [
+            json!({"files": true}),
+            json!({"files": false}),
+            json!({"fileTypes": []}),
+            json!({"fileTypes": ["psd", "psb", "3dm", "jtd", "abcdefghij"]}),
+            json!({"fileBigMB": 100}),
+            json!({"fileBigMB": 1000}),
+            json!({"fileBigMB": 200.0}),
+            json!({"fileBigGap": 10}),
+            json!({"fileBigGap": 60}),
+        ] {
+            assert!(validate_layer(&ok).is_ok(), "{ok}");
+        }
+        let hundred: Vec<String> = (0..100).map(|i| format!("x{i}")).collect();
+        assert!(validate_layer(&json!({ "fileTypes": hundred })).is_ok());
+        let too_many: Vec<String> = (0..101).map(|i| format!("x{i}")).collect();
+        assert!(validate_layer(&json!({ "fileTypes": too_many })).is_err());
+        // invalid
+        for bad in [
+            json!({"files": "yes"}),
+            json!({"files": 1}),
+            json!({"files": null}),
+            json!({"fileTypes": "docx"}),
+            json!({"fileTypes": ["DOCX"]}),
+            json!({"fileTypes": [".docx"]}),
+            json!({"fileTypes": [" docx"]}),
+            json!({"fileTypes": [""]}),
+            json!({"fileTypes": ["abcdefghijk"]}),
+            json!({"fileTypes": ["檔案"]}),
+            json!({"fileTypes": ["tar.gz"]}),
+            json!({"fileTypes": [1]}),
+            json!({"fileTypes": ["docx", "docx"]}),
+            json!({"fileBigMB": 300}),
+            json!({"fileBigMB": "500"}),
+            json!({"fileBigMB": 0}),
+            json!({"fileBigGap": 15}),
+            json!({"fileBigGap": 0}),
+            json!({"fileBigGap": 30.5}),
+            json!({"fileTypez": []}),
+        ] {
+            assert!(validate_layer(&bad).is_err(), "{bad}");
+        }
+        // a stored v0.0.6 `all` layer (no file keys) still yields the defaults
+        let old_all = json!({"keepDays": 7}).as_object().cloned().unwrap();
+        let m = merged(&defaults(), Some(&old_all));
+        assert_eq!(m["keepDays"], json!(7));
+        assert_eq!(m["files"], json!(false));
+        assert_eq!(m["fileTypes"], d["fileTypes"]);
+        // layering: a child equal to the parent is stripped, a different value is kept
+        let mut child = validate_layer(&json!({"files": false, "fileBigMB": 1000, "fileTypes": DEFAULT_FILE_TYPES})).unwrap();
+        strip_equal(&mut child, &m);
+        assert_eq!(child.len(), 1);
+        assert_eq!(child["fileBigMB"], json!(1000));
+        // readable diff
+        let diff = diff_text(&Map::new(), &validate_layer(&json!({"files": true, "fileBigGap": 10, "fileTypes": ["psd", "psb"]})).unwrap());
+        assert!(diff.contains(&"文件備份 → 開啟".to_string()), "{diff:?}");
+        assert!(diff.contains(&"備份的文件類型 → psd psb".to_string()), "{diff:?}");
+        assert!(diff.contains(&"大檔案最多多久存一個版本 → 每 10 分鐘".to_string()), "{diff:?}");
+        assert_eq!(value_text("fileTypes", Some(&d["fileTypes"])), "doc docx docm dot dotx rtf odt xls xlsx xlsm xlsb csv …共 17 種");
+        assert_eq!(value_text("fileTypes", Some(&json!([]))), "（沒有勾選任何類型）");
     }
     #[test]
     fn ticks() {
